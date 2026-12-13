@@ -226,8 +226,8 @@ class AppSettings(BaseSettings):
 
     finmind_token: str = ""
     gemini_api_key: str = ""
-    gemini_news_model: str = "gemini-2.5-flash"
-    gemini_synthesis_model: str = "gemini-2.5-pro"
+    gemini_news_model: str = "gemini-3.5-flash-lite"
+    gemini_synthesis_model: str = "gemini-3.8-flash"
     discord_webhook_url: str = ""
 
     def build_storage(self) -> StorageBackend:

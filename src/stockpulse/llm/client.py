@@ -186,10 +186,13 @@ class GeminiAdvisoryClient:
             raise ValueError("Empty Stage 1 Gemini response")
 
         cleaned = _extract_json_text(raw_text)
-        summary = MarketNewsSummary.model_validate_json(cleaned)
-        if summary.market is not market or summary.as_of_date != trade_date:
-            summary = summary.model_copy(update={"market": market, "as_of_date": trade_date})
-        return summary
+        data = json.loads(cleaned)
+        if not isinstance(data, dict):
+            raise ValueError("Stage 1 Gemini response JSON must be an object")
+        # Authoritative market/date prevents LLM formatting quirks (e.g. "TW (XTAI)")
+        data["market"] = market.value
+        data["as_of_date"] = trade_date.isoformat()
+        return MarketNewsSummary.model_validate(data)
 
     def _parse_stage2_response(self, response: Any) -> AdvisoryReport:
         parsed = getattr(response, "parsed", None)
