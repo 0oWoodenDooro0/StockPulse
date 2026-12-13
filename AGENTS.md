@@ -20,3 +20,17 @@ Read [`GLOSSARY.md`](GLOSSARY.md) and [`docs/design/architecture.md`](docs/desig
 - Targeted tests: `uv run pytest tests/test_risk.py`
 - Full verification: `uv run ruff check src tests && uv run pytest`
 - CLI entrypoint: `uv run stockcli --help`
+
+## Agent skills
+
+### Issue tracker
+
+GitHub issues via the `gh` CLI. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Five canonical triage roles (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`) mapped to GitHub issue labels. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context layout (`GLOSSARY.md` and `docs/adr/` at the repo root). See `docs/agents/domain.md`.
