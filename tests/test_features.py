@@ -332,6 +332,20 @@ def test_walk_forward_splitter_expanding_rolling_and_purge_gap() -> None:
         )
 
 
+def test_walk_forward_splitter_tail_anchor_uses_most_recent_dates_and_full_history() -> None:
+    unique_dates = [date(2022, 1, 3) + timedelta(days=i) for i in range(500)]
+    splitter = WalkForwardSplitter(
+        n_splits=5, min_train_dates=120, val_dates=20, purge_gap=5, expanding=True
+    )
+    folds = splitter.split(unique_dates)
+    assert len(folds) == 5
+    # Last fold must validate through the most recent date (not stall at day 225!)
+    assert folds[-1].val_dates[-1] == unique_dates[-1]
+    # First fold trains on ~395 days (500 - 5*20 - 5), not just 120
+    assert len(folds[0].train_dates) == 395
+    assert folds[0].val_dates[0] == unique_dates[400]
+
+
 def test_fold_scaler_isolation_3d_and_pickle() -> None:
     rng = np.random.default_rng(123)
     x_tab = rng.normal(10.0, 2.0, size=(50, 4))
