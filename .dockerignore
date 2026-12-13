@@ -1,0 +1,20 @@
+# VCS and local environment
+.git
+.venv
+.env
+.data
+
+# Personal configs (never bake into image)
+config/portfolio.yaml
+config/watchlist.yaml
+config/risk.yaml
+
+# Tests, docs, and local caches
+tests
+docs
+__pycache__
+*.py[cod]
+.pytest_cache
+.ruff_cache
+*.db
+artifacts/
