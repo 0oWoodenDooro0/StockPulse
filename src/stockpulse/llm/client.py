@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import time
 from collections.abc import Sequence
@@ -23,6 +24,17 @@ from stockpulse.risk import PositionRiskAssessment
 logger = logging.getLogger(__name__)
 
 _JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*\n?(.*?)\n?```$", re.DOTALL | re.IGNORECASE)
+
+
+def _sanitize_json_value(value: Any) -> Any:
+    """Recursively replace non-finite floats (NaN/Inf) with None for strict RFC 8259 JSON."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_json_value(v) for v in value]
+    return value
 
 
 def _extract_json_text(raw_text: str) -> str:
@@ -228,5 +240,5 @@ class GeminiAdvisoryClient:
         return (
             "Generate a structured short-swing (1-5 trading days) AdvisoryReport from the "
             "following quantitative predictions, risk assessments, and news summary:\n\n"
-            + json.dumps(payload, ensure_ascii=False)
+            + json.dumps(_sanitize_json_value(payload), ensure_ascii=False, allow_nan=False)
         )

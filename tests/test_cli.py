@@ -109,3 +109,84 @@ def test_cli_train_dry_run_and_report_and_run_holiday(tmp_path: Path) -> None:
     assert res_report.exit_code == 0
     assert "TW" in res_report.stdout
 
+
+def test_cli_train_colab_non_dry_run_promotes_and_updates_active_version(
+    monkeypatch, tmp_path: Path
+) -> None:
+    import json
+    from datetime import UTC, datetime
+
+    import stockpulse.cli as cli_mod
+    from stockpulse.config import Market
+    from stockpulse.training.artifacts import REQUIRED_ARTIFACT_FILES, ArtifactStore
+    from stockpulse.training.colab_runner import ColabRunResult
+
+    env = {
+        "STOCKPULSE_WORKSPACE_ROOT": str(tmp_path),
+        "STOCKPULSE_FINMIND_TOKEN": "tok_secret_123",
+    }
+    runner.invoke(app, ["init"], env=env)
+
+    captured_kwargs: dict[str, object] = {}
+
+    class MockColabRunner:
+        def run(self, **kwargs) -> ColabRunResult:
+            captured_kwargs.update(kwargs)
+            out_dir = Path(kwargs["output_dir"])
+            ver = kwargs["version"] or "v_colab_test"
+            bundle_dir = out_dir / "artifacts" / "tw" / ver
+            bundle_dir.mkdir(parents=True, exist_ok=True)
+            report_payload = {
+                "market": "TW",
+                "version": ver,
+                "created_at": datetime.now(UTC).isoformat(),
+                "n_folds": 3,
+                "n_samples": 120,
+                "oos_ic_5d": 0.08,
+                "oos_brier_1d": 0.21,
+                "oos_brier_5d": 0.20,
+                "oos_accuracy_1d": 0.56,
+                "oos_accuracy_5d": 0.58,
+                "oos_auc_5d": 0.62,
+                "fold_metrics": [],
+                "promoted": False,
+                "rejection_reasons": [],
+            }
+            for fname in REQUIRED_ARTIFACT_FILES:
+                content = (
+                    json.dumps(report_payload).encode("utf-8")
+                    if fname == "walkforward_report.json"
+                    else b"dummy-artifact"
+                )
+                (bundle_dir / fname).write_bytes(content)
+            return ColabRunResult(
+                session_name="stockpulse-tw-v_colab_test",
+                gpu=str(kwargs["gpu"]),
+                market=Market.TW,
+                version=ver,
+                commands=[],
+                downloaded_files=[str(bundle_dir / f) for f in REQUIRED_ARTIFACT_FILES],
+                dry_run=False,
+                local_artifact_dir=bundle_dir,
+            )
+
+    monkeypatch.setattr(cli_mod, "ColabTrainingRunner", MockColabRunner)
+
+    res = runner.invoke(
+        app,
+        ["train", "--market", "tw", "--gpu", "L4", "--version", "v_colab_test"],
+        env=env,
+    )
+    assert res.exit_code == 0, res.output
+    assert captured_kwargs["output_dir"] == tmp_path
+    assert captured_kwargs["env"] == {"FINMIND_TOKEN": "tok_secret_123"}
+    assert "PROMOTED" in res.stdout
+
+    from stockpulse.storage import LocalStorage
+
+    store = ArtifactStore(LocalStorage(tmp_path))
+    active = store.read_active_version(Market.TW)
+    assert active is not None
+    assert active.version == "v_colab_test"
+    assert active.metrics["oos_ic_5d"] == 0.08
+

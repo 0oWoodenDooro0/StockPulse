@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 from datetime import UTC, datetime
+from pathlib import Path
 
 import numpy as np
 import onnxruntime as ort
@@ -299,12 +300,47 @@ def test_colab_runner_gpu_validation_and_dry_run(tmp_path) -> None:
         dry_run=True,
     )
     assert dry_res.dry_run is True
+    assert dry_res.local_artifact_dir == tmp_path / "out" / "artifacts" / "tw" / "v1"
     assert calls == []
     assert dry_res.commands[0] == ["colab", "new", "-s", dry_res.session_name, "--gpu", "L4"]
     assert dry_res.commands[1][:4] == ["colab", "install", "-s", dry_res.session_name]
     assert dry_res.commands[2][1] == "upload"
-    assert dry_res.commands[3][1] == "exec"
+    assert dry_res.commands[2][-1] == "/content/stockpulse_src.zip"
+    assert dry_res.commands[3][1] == "upload"
+    assert dry_res.commands[3][-1] == "/content/colab_train.py"
+    assert dry_res.commands[4][1] == "exec"
     assert dry_res.commands[-1] == ["colab", "stop", "-s", dry_res.session_name]
+
+
+def test_colab_runner_packages_src_and_wrapper_adds_sys_path(tmp_path) -> None:
+    captured: dict[str, object] = {}
+
+    def inspecting_runner(cmd: list[str]) -> None:
+        if len(cmd) > 1 and cmd[1] == "upload" and cmd[-1] == "/content/stockpulse_src.zip":
+            import zipfile
+
+            with zipfile.ZipFile(cmd[4], "r") as zf:
+                captured["zip_names"] = zf.namelist()
+        if len(cmd) > 1 and cmd[1] == "exec":
+            wrapper_idx = cmd.index("-f") + 1
+            captured["wrapper_text"] = Path(cmd[wrapper_idx]).read_text(encoding="utf-8")
+
+    runner = ColabTrainingRunner(command_runner=inspecting_runner, colab_binary="colab")
+    res = runner.run(
+        market=Market.TW,
+        gpu="L4",
+        output_dir=tmp_path / "out",
+        version="v_pkg",
+    )
+    assert res.local_artifact_dir == tmp_path / "out" / "artifacts" / "tw" / "v_pkg"
+    zip_names = captured["zip_names"]
+    assert isinstance(zip_names, list)
+    assert any(name == "stockpulse/__init__.py" for name in zip_names)
+    assert any(name == "stockpulse/training/colab_script.py" for name in zip_names)
+    wrapper_text = str(captured["wrapper_text"])
+    assert "/content/stockpulse_src.zip" in wrapper_text
+    assert "/content/src" in wrapper_text
+    assert "sys.path" in wrapper_text
 
 
 def test_colab_runner_guaranteed_stop_on_exec_failure(tmp_path) -> None:
@@ -326,9 +362,9 @@ def test_colab_runner_guaranteed_stop_on_exec_failure(tmp_path) -> None:
         )
 
     subcommands = [cmd[1] for cmd in calls]
-    assert subcommands == ["new", "install", "upload", "exec", "stop"]
+    assert subcommands == ["new", "install", "upload", "upload", "exec", "stop"]
     assert calls[-1] == ["colab", "stop", "-s", calls[0][3]]
-    exec_cmd = calls[3]
+    exec_cmd = calls[4]
     assert "--timeout" in exec_cmd
     assert "--env" in exec_cmd
     assert "FINMIND_TOKEN=tok123" in exec_cmd
@@ -353,3 +389,107 @@ def test_colab_script_argument_parsing(tmp_path) -> None:
     assert ns.version == "v20260101"
     assert ns.lookback_days == 365
     assert ns.symbols == "2330,2317"
+
+
+def test_colab_script_accepts_both_finmind_token_env_vars(monkeypatch, tmp_path) -> None:
+    from stockpulse.training import colab_script
+
+    captured_tokens: list[str | None] = []
+
+    class DummyProvider:
+        def __init__(self, finmind_token: str | None = None) -> None:
+            captured_tokens.append(finmind_token)
+
+        def fetch_daily_history(self, *_args, **_kwargs):
+            import pandas as pd
+
+            return pd.DataFrame()
+
+    class DummyTrainer:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        def train_from_panel(self, **_kwargs):
+            from types import SimpleNamespace
+
+            return SimpleNamespace(
+                market=Market.TW,
+                version="v1",
+                promoted=False,
+                report=SimpleNamespace(oos_ic_5d=0.0, oos_brier_5d=0.25, oos_accuracy_5d=0.5),
+                rejection_reasons=[],
+                artifact_prefix="artifacts/tw/v1",
+            )
+
+    monkeypatch.setattr(colab_script, "TWMarketProvider", DummyProvider)
+    monkeypatch.setattr(colab_script, "EnsembleTrainer", DummyTrainer)
+
+    monkeypatch.delenv("FINMIND_TOKEN", raising=False)
+    monkeypatch.setenv("STOCKPULSE_FINMIND_TOKEN", "legacy_tok")
+    colab_script.main(["--market", "tw", "--output-dir", str(tmp_path), "--symbols", "2330"])
+
+    monkeypatch.setenv("FINMIND_TOKEN", "primary_tok")
+    colab_script.main(["--market", "tw", "--output-dir", str(tmp_path), "--symbols", "2330"])
+
+    assert captured_tokens == ["legacy_tok", "primary_tok"]
+
+
+def test_training_config_defaults_to_alpha_and_meta_blender_uses_calibrated_cv() -> None:
+    from sklearn.calibration import CalibratedClassifierCV
+
+    cfg = TrainingConfig()
+    assert cfg.target_mode == "alpha"
+
+    rng = np.random.default_rng(7)
+    x1 = rng.uniform(0.2, 0.8, size=(30, 3))
+    x5 = rng.uniform(0.2, 0.8, size=(30, 3))
+    y1 = np.array([0, 1] * 15, dtype=np.float64)
+    y5 = np.array([0, 0, 1, 1] * 7 + [0, 1], dtype=np.float64)
+    r5 = np.where(y5 > 0.5, 0.03, -0.02)
+
+    blender = MetaBlender(random_state=42).fit(x1, x5, y1, y5, r5)
+    assert isinstance(blender.clf_1d, CalibratedClassifierCV)
+    assert isinstance(blender.clf_5d, CalibratedClassifierCV)
+
+
+def test_ensemble_trainer_evaluates_oos_metrics_out_of_fold(monkeypatch, tmp_path) -> None:
+    import stockpulse.training.pipeline as pipe_mod
+
+    # Make MetaBlender.predict return an inverted/adversarial prediction if called for OOS eval
+    orig_predict = MetaBlender.predict
+
+    def poisoned_predict(self, bp1, bp5):
+        p1, p5, er, unc = orig_predict(self, bp1, bp5)
+        return 1.0 - p1, 1.0 - p5, er, unc
+
+    monkeypatch.setattr(pipe_mod.MetaBlender, "predict", poisoned_predict)
+
+    panel, bench = _make_synthetic_panel(n_days=140, n_symbols=3)
+    trainer = EnsembleTrainer(
+        storage=LocalStorage(tmp_path),
+        config=TrainingConfig(
+            n_splits=2,
+            min_train_dates=60,
+            val_dates=20,
+            purge_gap=5,
+            seq_len=20,
+            lgbm_n_estimators=10,
+            catboost_iterations=10,
+            seq_epochs=2,
+            use_torch=False,
+        ),
+        thresholds=PromotionThresholds(
+            min_oos_ic_5d=-1.0,
+            max_oos_brier_5d=1.0,
+            min_oos_accuracy_5d=0.0,
+        ),
+    )
+    res = trainer.train_from_panel(
+        market=Market.US,
+        panel_by_symbol=panel,
+        benchmark_bars=bench,
+        version="v_oos_check",
+    )
+    # OOS metrics must match out-of-fold fold_metrics, NOT poisoned MetaBlender.predict
+    fold_accs = [fm.accuracy_5d for fm in res.report.fold_metrics]
+    assert np.isclose(res.report.oos_accuracy_5d, float(np.mean(fold_accs)), atol=1e-6)

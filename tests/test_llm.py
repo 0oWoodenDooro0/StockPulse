@@ -581,3 +581,46 @@ def test_synthesize_advisory_rejects_empty_or_malformed_response(
             contexts=[],
             news_summary=news,
         )
+
+
+def test_synthesize_advisory_sanitizes_nan_in_intraday_confirmation() -> None:
+    from stockpulse.features.schema import IntradayConfirmation
+
+    raw_report = AdvisoryReport(
+        market=Market.TW,
+        trade_date=date(2026, 12, 13),
+        model_version="tw-v1",
+        market_overview="Neutral",
+    )
+    fake = _FakeGenAIClient([SimpleNamespace(text=raw_report.model_dump_json())])
+    client = GeminiAdvisoryClient(
+        news_model="gemini-2.5-flash",
+        synthesis_model="gemini-2.5-pro",
+        client=fake,
+    )
+    ctx = SymbolAdvisoryContext(
+        market=Market.TW,
+        symbol="2330",
+        p_up_1d=0.6,
+        p_up_5d=0.65,
+        expected_return_5d=0.02,
+        uncertainty=0.05,
+        intraday_confirmation=IntradayConfirmation(
+            gap_from_prev_close_pct=0.01,
+            change_from_open_pct=0.015,
+            intraday_range_position=0.8,
+            relative_volume_1h_20d=float("nan"),
+        ),
+    )
+    client.synthesize_advisory(
+        market=Market.TW,
+        trade_date=date(2026, 12, 13),
+        model_version="tw-v1",
+        contexts=[ctx],
+        news_summary=MarketNewsSummary(market=Market.TW, as_of_date=date(2026, 12, 13)),
+    )
+    prompt = fake.models.calls[0]["contents"]
+    json_str = prompt.split("\n\n", 1)[1]
+    assert "NaN" not in json_str
+    parsed = json.loads(json_str, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+    assert parsed["contexts"][0]["intraday_confirmation"]["relative_volume_1h_20d"] is None

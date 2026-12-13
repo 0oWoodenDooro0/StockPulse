@@ -355,6 +355,22 @@ def test_run_daily_advisory_end_to_end_guardrail_override_peak_price_and_friday_
     assert load_portfolio(storage).find(Market.US, "BBB").peak_price == Decimal("130")
     assert not storage.exists(JOURNAL_STORAGE_KEY)
 
+    # Every SymbolAdvisoryContext must have intraday_confirmation & Stage 2 prompt valid JSON
+    assert len(dry_res.contexts) == 3
+    for ctx in dry_res.contexts:
+        assert ctx.intraday_confirmation is not None
+        assert 0.0 <= ctx.intraday_confirmation.intraday_range_position <= 1.0
+
+    stage2_prompt = llm_client._client.models.calls[1]["contents"]  # type: ignore[attr-defined]
+    stage2_json = stage2_prompt.split("\n\n", 1)[1]
+    assert "NaN" not in stage2_json
+    import json
+
+    parsed_prompt = json.loads(
+        stage2_json, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c))
+    )
+    assert all(c["intraday_confirmation"] is not None for c in parsed_prompt["contexts"])
+
     # Now run LIVE (dry_run=False) with fresh fake Gemini client
     llm_client_live = GeminiAdvisoryClient(
         news_model="gemini-2.5-flash",

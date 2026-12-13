@@ -28,6 +28,7 @@ from stockpulse.config import (
 from stockpulse.features import (
     add_cross_sectional_ranks,
     build_eod_features,
+    build_intraday_confirmation,
     build_sequence_tensors,
 )
 from stockpulse.inference import EnsemblePredictor, PredictionOutput
@@ -476,6 +477,7 @@ def run_daily_advisory(
                     symbol=sym,
                     name=name_map.get(sym, ""),
                     intraday_snapshot=snapshots[sym],
+                    intraday_confirmation=build_intraday_confirmation(snapshots[sym]),
                     p_up_1d=pred.p_up_1d,
                     p_up_5d=pred.p_up_5d,
                     expected_return_5d=pred.expected_return_5d,

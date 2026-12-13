@@ -36,7 +36,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     market = Market(args.market.upper())
     version = args.version or datetime.now(UTC).strftime("v%Y%m%d%H%M%S")
-    finmind_token = args.finmind_token or os.environ.get("FINMIND_TOKEN")
+    finmind_token = (
+        args.finmind_token
+        or os.getenv("FINMIND_TOKEN")
+        or os.getenv("STOCKPULSE_FINMIND_TOKEN", "")
+        or None
+    )
 
     end_date = date.today()
     start_date = end_date - timedelta(days=max(120, args.lookback_days))

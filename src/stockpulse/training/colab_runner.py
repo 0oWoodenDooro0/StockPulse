@@ -3,6 +3,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 import tempfile
+import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -41,6 +42,21 @@ class ColabRunResult:
     commands: list[list[str]] = field(default_factory=list)
     downloaded_files: list[str] = field(default_factory=list)
     dry_run: bool = False
+    local_artifact_dir: Path = Path(".")
+
+
+def _package_stockpulse_source(dest_zip: Path) -> Path:
+    """Archive the ``stockpulse`` Python package into ``dest_zip`` for Colab upload."""
+    pkg_root = Path(__file__).resolve().parents[1]
+    with zipfile.ZipFile(dest_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for path in sorted(pkg_root.rglob("*")):
+            if not path.is_file():
+                continue
+            if "__pycache__" in path.parts or path.suffix in {".pyc", ".pyo"}:
+                continue
+            arcname = Path("stockpulse") / path.relative_to(pkg_root)
+            zf.write(path, arcname.as_posix())
+    return dest_zip
 
 
 class ColabTrainingRunner:
@@ -99,6 +115,7 @@ class ColabTrainingRunner:
         local_bundle_dir = out_root / "artifacts" / market.value.lower() / run_version
 
         with tempfile.TemporaryDirectory() as tmp_dir:
+            src_zip_path = _package_stockpulse_source(Path(tmp_dir) / "stockpulse_src.zip")
             wrapper_path = Path(tmp_dir) / "run_colab_train.py"
             cmd_args = [
                 "python",
@@ -115,8 +132,15 @@ class ColabTrainingRunner:
             if symbols:
                 cmd_args.extend(["--symbols", ",".join(symbols)])
             wrapper_path.write_text(
-                "import subprocess, sys\n"
-                f"raise SystemExit(subprocess.call({cmd_args!r}))\n",
+                "import os, subprocess, sys, zipfile\n"
+                "with zipfile.ZipFile('/content/stockpulse_src.zip', 'r') as zf:\n"
+                "    zf.extractall('/content/src')\n"
+                "if '/content/src' not in sys.path:\n"
+                "    sys.path.insert(0, '/content/src')\n"
+                "env = os.environ.copy()\n"
+                "prev_pp = env.get('PYTHONPATH', '')\n"
+                "env['PYTHONPATH'] = f'/content/src:{prev_pp}' if prev_pp else '/content/src'\n"
+                f"raise SystemExit(subprocess.call({cmd_args!r}, env=env))\n",
                 encoding="utf-8",
             )
 
@@ -127,6 +151,14 @@ class ColabTrainingRunner:
                 "-s",
                 session,
                 *COLAB_INSTALL_PACKAGES,
+            ]
+            upload_src_cmd = [
+                self.colab_binary,
+                "upload",
+                "-s",
+                session,
+                str(src_zip_path),
+                "/content/stockpulse_src.zip",
             ]
             upload_cmd = [
                 self.colab_binary,
@@ -165,6 +197,7 @@ class ColabTrainingRunner:
             planned_commands = [
                 new_cmd,
                 install_cmd,
+                upload_src_cmd,
                 upload_cmd,
                 exec_cmd,
                 *download_cmds,
@@ -179,6 +212,7 @@ class ColabTrainingRunner:
                     commands=planned_commands,
                     downloaded_files=[str(local_bundle_dir / f) for f in REQUIRED_ARTIFACT_FILES],
                     dry_run=True,
+                    local_artifact_dir=local_bundle_dir,
                 )
 
             local_bundle_dir.mkdir(parents=True, exist_ok=True)
@@ -186,6 +220,7 @@ class ColabTrainingRunner:
             self._exec(new_cmd)
             try:
                 self._exec(install_cmd)
+                self._exec(upload_src_cmd)
                 self._exec(upload_cmd)
                 self._exec(exec_cmd)
                 for dl_cmd, filename in zip(download_cmds, REQUIRED_ARTIFACT_FILES, strict=True):
@@ -202,4 +237,5 @@ class ColabTrainingRunner:
                 commands=planned_commands,
                 downloaded_files=downloaded,
                 dry_run=False,
+                local_artifact_dir=local_bundle_dir,
             )

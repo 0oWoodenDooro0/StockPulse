@@ -14,6 +14,7 @@ from catboost import CatBoostClassifier
 from lightgbm import LGBMClassifier
 from pydantic import BaseModel, Field
 from scipy.stats import spearmanr
+from sklearn.calibration import CalibratedClassifierCV
 from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.metrics import brier_score_loss, roc_auc_score
 
@@ -55,6 +56,7 @@ class TrainingConfig(BaseModel):
     catboost_iterations: int = Field(default=120, ge=1)
     catboost_depth: int = Field(default=4, ge=1, le=10)
     seq_epochs: int = Field(default=10, ge=1)
+    target_mode: Literal["alpha", "absolute"] = "alpha"
     random_state: int = 42
     use_torch: bool | None = None
 
@@ -84,9 +86,15 @@ class MetaBlender:
         y_int = (np.asarray(y) > 0.5).astype(np.int64)
         if len(np.unique(y_int)) < 2:
             return _ConstantClassifier(float(y_int.mean()) if len(y_int) else 0.5)
-        clf = LogisticRegression(max_iter=500, random_state=self.random_state)
-        clf.fit(x, y_int)
-        return clf
+        base_clf = LogisticRegression(max_iter=500, random_state=self.random_state)
+        min_class_count = int(np.bincount(y_int, minlength=2).min())
+        if min_class_count >= 3:
+            cv_folds = min(5, min_class_count)
+            clf = CalibratedClassifierCV(base_clf, cv=cv_folds, method="sigmoid")
+            clf.fit(x, y_int)
+            return clf
+        base_clf.fit(x, y_int)
+        return base_clf
 
     def fit(
         self,
@@ -210,6 +218,8 @@ class EnsembleTrainer:
         if market is Market.TW:
             base_cols.extend(TW_CHIP_FEATURES)
 
+        target_1d_col, target_5d_col, ret_5d_col = self._target_columns()
+
         frames: list[pd.DataFrame] = []
         seq_chunks: list[np.ndarray] = []
 
@@ -237,16 +247,16 @@ class EnsembleTrainer:
                 continue
 
             merged = eod_df.merge(
-                labels_df[["date", "ret_5d_fwd", "target_up_1d", "target_up_5d"]],
+                labels_df[["date", ret_5d_col, target_1d_col, target_5d_col]],
                 on="date",
                 how="inner",
             )
             seq_idx_map = {d: i for i, d in enumerate(seq_dates)}
             valid_mask = (
                 merged["date"].isin(seq_idx_map)
-                & merged["target_up_1d"].notna()
-                & merged["target_up_5d"].notna()
-                & merged["ret_5d_fwd"].notna()
+                & merged[target_1d_col].notna()
+                & merged[target_5d_col].notna()
+                & merged[ret_5d_col].notna()
             )
             merged = merged.loc[valid_mask].copy()
             if merged.empty:
@@ -254,7 +264,6 @@ class EnsembleTrainer:
 
             merged["symbol"] = symbol
             seq_indices = [seq_idx_map[d] for d in merged["date"]]
-            merged["_seq_pos"] = np.arange(len(seq_chunks), len(seq_chunks) + len(merged))
             seq_chunks.append(x_seq[seq_indices])
             frames.append(merged)
 
@@ -275,9 +284,14 @@ class EnsembleTrainer:
         panel_df["_orig_idx"] = np.arange(len(panel_df))
         panel_df = panel_df.sort_values(["date", "symbol"]).reset_index(drop=True)
         aligned_seq = all_seq[panel_df["_orig_idx"].to_numpy(dtype=np.int64)]
-        panel_df = panel_df.drop(columns=["_orig_idx", "_seq_pos"], errors="ignore")
+        panel_df = panel_df.drop(columns=["_orig_idx"], errors="ignore")
 
         return panel_df, aligned_seq, eod_feature_cols
+
+    def _target_columns(self) -> tuple[str, str, str]:
+        if self.config.target_mode == "alpha":
+            return "target_alpha_1d", "target_alpha_5d", "alpha_5d_fwd"
+        return "target_up_1d", "target_up_5d", "ret_5d_fwd"
 
     def train_from_panel(
         self,
@@ -304,9 +318,10 @@ class EnsembleTrainer:
             posinf=0.0,
             neginf=0.0,
         )
-        y_1d_all = panel_df["target_up_1d"].to_numpy(dtype=np.float64)
-        y_5d_all = panel_df["target_up_5d"].to_numpy(dtype=np.float64)
-        ret_5d_all = panel_df["ret_5d_fwd"].to_numpy(dtype=np.float64)
+        target_1d_col, target_5d_col, ret_5d_col = self._target_columns()
+        y_1d_all = panel_df[target_1d_col].to_numpy(dtype=np.float64)
+        y_5d_all = panel_df[target_5d_col].to_numpy(dtype=np.float64)
+        ret_5d_all = panel_df[ret_5d_col].to_numpy(dtype=np.float64)
 
         splitter = WalkForwardSplitter(
             n_splits=self.config.n_splits,
@@ -399,7 +414,8 @@ class EnsembleTrainer:
             blender = MetaBlender(random_state=self.config.random_state).fit(
                 oof_p1, oof_p5, oof_y1, oof_y5, oof_r5
             )
-            blend_p1, blend_p5, _, _ = blender.predict(oof_p1, oof_p5)
+            oof_mean_p1 = oof_p1.mean(axis=1)
+            oof_mean_p5 = oof_p5.mean(axis=1)
 
             created_at = datetime.now(UTC)
             report = WalkForwardReport(
@@ -408,12 +424,12 @@ class EnsembleTrainer:
                 created_at=created_at,
                 n_folds=len(folds),
                 n_samples=len(oof_y5),
-                oos_ic_5d=_safe_spearman_ic(blend_p5, oof_r5),
-                oos_brier_1d=float(brier_score_loss((oof_y1 > 0.5).astype(int), blend_p1)),
-                oos_brier_5d=float(brier_score_loss((oof_y5 > 0.5).astype(int), blend_p5)),
-                oos_accuracy_1d=float(np.mean((blend_p1 >= 0.5) == (oof_y1 > 0.5))),
-                oos_accuracy_5d=float(np.mean((blend_p5 >= 0.5) == (oof_y5 > 0.5))),
-                oos_auc_5d=_safe_auc(oof_y5, blend_p5),
+                oos_ic_5d=_safe_spearman_ic(oof_mean_p5, oof_r5),
+                oos_brier_1d=float(brier_score_loss((oof_y1 > 0.5).astype(int), oof_mean_p1)),
+                oos_brier_5d=float(brier_score_loss((oof_y5 > 0.5).astype(int), oof_mean_p5)),
+                oos_accuracy_1d=float(np.mean((oof_mean_p1 >= 0.5) == (oof_y1 > 0.5))),
+                oos_accuracy_5d=float(np.mean((oof_mean_p5 >= 0.5) == (oof_y5 > 0.5))),
+                oos_auc_5d=_safe_auc(oof_y5, oof_mean_p5),
                 fold_metrics=fold_metrics,
             )
 

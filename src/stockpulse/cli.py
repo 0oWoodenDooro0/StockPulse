@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -38,6 +39,7 @@ from stockpulse.training import (
     ColabTrainingRunner,
     EnsembleTrainer,
     TrainingConfig,
+    WalkForwardReport,
     build_training_universe,
 )
 
@@ -57,6 +59,7 @@ app.add_typer(market_app, name="market")
 app.add_typer(sync_app, name="sync")
 
 console = Console()
+logger = logging.getLogger(__name__)
 
 
 def _settings() -> AppSettings:
@@ -458,15 +461,35 @@ def train_models(
             benchmark = watchlist.for_market(mkt).benchmark
             benchmark_bars = provider.fetch_daily_history(benchmark, start_d, end_d)
             panel: dict[str, object] = {}
+            chips_by_symbol: dict[str, object] = {}
+            margin_by_symbol: dict[str, object] = {}
             for sym in symbols:
                 bars = provider.fetch_daily_history(sym, start_d, end_d)
                 if not bars.empty:
                     panel[sym] = bars
+                    if mkt is Market.TW and hasattr(provider, "fetch_institutional_chips"):
+                        try:
+                            chips_by_symbol[sym] = provider.fetch_institutional_chips(
+                                sym, start_d, end_d
+                            )
+                        except Exception as exc:
+                            logger.warning(
+                                "Failed to fetch institutional chips for %s: %s", sym, exc
+                            )
+                    if mkt is Market.TW and hasattr(provider, "fetch_margin_balance"):
+                        try:
+                            margin_by_symbol[sym] = provider.fetch_margin_balance(
+                                sym, start_d, end_d
+                            )
+                        except Exception as exc:
+                            logger.warning("Failed to fetch margin balance for %s: %s", sym, exc)
             trainer = EnsembleTrainer(storage=storage, config=TrainingConfig())
             res = trainer.train_from_panel(
                 market=mkt,
                 panel_by_symbol=panel,  # type: ignore[arg-type]
                 benchmark_bars=benchmark_bars,
+                chips_by_symbol=chips_by_symbol or None,  # type: ignore[arg-type]
+                margin_by_symbol=margin_by_symbol or None,  # type: ignore[arg-type]
                 version=version,
             )
             status_tag = "[green]PROMOTED[/green]" if res.promoted else "[yellow]REJECTED[/yellow]"
@@ -480,8 +503,8 @@ def train_models(
                 console.print(f"Rejection reasons: {', '.join(res.rejection_reasons)}")
         else:
             runner = ColabTrainingRunner()
-            output_dir = Path(cfg.workspace_root) / "artifacts" / mkt.value.lower()
-            env = {"STOCKPULSE_FINMIND_TOKEN": cfg.finmind_token} if cfg.finmind_token else None
+            output_dir = Path(cfg.workspace_root)
+            env = {"FINMIND_TOKEN": cfg.finmind_token} if cfg.finmind_token else None
             try:
                 colab_res = runner.run(
                     market=mkt,
@@ -502,10 +525,25 @@ def train_models(
                 for cmd in colab_res.commands:
                     console.print("  " + " ".join(cmd))
             else:
+                bundle_files = {
+                    fname: (colab_res.local_artifact_dir / fname).read_bytes()
+                    for fname in REQUIRED_ARTIFACT_FILES
+                }
+                store = ArtifactStore(storage)
+                store.save_bundle(mkt, colab_res.version, bundle_files)
+                report = WalkForwardReport.model_validate_json(
+                    bundle_files["walkforward_report.json"].decode("utf-8")
+                )
+                promoted, reasons = store.promote_version(mkt, colab_res.version, report)
+                status_tag = "[green]PROMOTED[/green]" if promoted else "[yellow]REJECTED[/yellow]"
                 console.print(
                     f"[green]Colab training finished[/green] {mkt.value} "
-                    f"session={colab_res.session_name} output={colab_res.output_dir}"
+                    f"session={colab_res.session_name} "
+                    f"output={colab_res.local_artifact_dir} "
+                    f"status={status_tag} version={colab_res.version}"
                 )
+                if reasons:
+                    console.print(f"Rejection reasons: {', '.join(reasons)}")
 
 
 @app.command("report")

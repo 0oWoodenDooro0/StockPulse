@@ -6,6 +6,7 @@ from enum import StrEnum
 from pydantic import BaseModel, Field
 
 from stockpulse.config import Market
+from stockpulse.features.schema import IntradayConfirmation
 from stockpulse.market.models import IntradaySnapshot
 from stockpulse.risk import PositionRiskAssessment
 
@@ -57,6 +58,7 @@ class SymbolAdvisoryContext(BaseModel):
     symbol: str
     name: str = ""
     intraday_snapshot: IntradaySnapshot | None = None
+    intraday_confirmation: IntradayConfirmation | None = None
     p_up_1d: float = Field(ge=0.0, le=1.0, allow_inf_nan=False)
     p_up_5d: float = Field(ge=0.0, le=1.0, allow_inf_nan=False)
     expected_return_5d: float = Field(allow_inf_nan=False)
