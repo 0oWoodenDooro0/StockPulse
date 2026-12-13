@@ -523,7 +523,19 @@ def train_models(
             if dry_run:
                 console.print(f"[cyan]Dry-run Colab plan ({mkt.value}, GPU={gpu}):[/cyan]")
                 for cmd in colab_res.commands:
-                    console.print("  " + " ".join(cmd))
+                    redacted: list[str] = []
+                    mask_next = False
+                    for part in cmd:
+                        if mask_next:
+                            key, sep, _ = part.partition("=")
+                            redacted.append(f"{key}=***" if sep else "***")
+                            mask_next = False
+                        elif part == "--env":
+                            redacted.append(part)
+                            mask_next = True
+                        else:
+                            redacted.append(part)
+                    console.print("  " + " ".join(redacted))
             else:
                 bundle_files = {
                     fname: (colab_res.local_artifact_dir / fname).read_bytes()

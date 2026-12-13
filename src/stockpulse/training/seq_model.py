@@ -166,19 +166,21 @@ def _train_and_export_torch_onnx(
             loss.backward()
             optimizer.step()
 
+    import inspect
+
     model.eval()
     model_cpu = model.to("cpu")
     dummy = torch.zeros((1, seq_len, n_features), dtype=torch.float32)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    torch.onnx.export(
-        model_cpu,
-        (dummy,),
-        str(output_path),
-        input_names=["sequence"],
-        output_names=["logits"],
-        dynamic_axes={"sequence": {0: "batch"}, "logits": {0: "batch"}},
-        opset_version=17,
-    )
+    export_kwargs: dict[str, Any] = {
+        "input_names": ["sequence"],
+        "output_names": ["logits"],
+        "dynamic_axes": {"sequence": {0: "batch"}, "logits": {0: "batch"}},
+        "opset_version": 17,
+    }
+    if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+        export_kwargs["dynamo"] = False
+    torch.onnx.export(model_cpu, (dummy,), str(output_path), **export_kwargs)
 
 
 def train_and_export_sequence_onnx(
