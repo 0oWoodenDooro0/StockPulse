@@ -190,7 +190,12 @@ class RiskConfig(BaseModel):
                 )
             mkt = Market(market_part.strip().upper())
             sym = normalize_symbol(symbol_part)
-            normalized[f"{mkt.value}:{sym}"] = override
+            norm_key = f"{mkt.value}:{sym}"
+            if norm_key in normalized:
+                raise ValueError(
+                    f"Duplicate risk override key after normalization: {norm_key!r}"
+                )
+            normalized[norm_key] = override
         return normalized
 
     def rule_for(self, market: Market, symbol: str) -> RiskRule:

@@ -175,6 +175,18 @@ def test_risk_config_partial_override_inherits_custom_defaults_and_normalizes_ke
     assert reloaded_rule.max_position_weight == Decimal("0.20")
 
 
+def test_risk_config_rejects_duplicate_normalized_override_keys() -> None:
+    with pytest.raises(ValueError, match="Duplicate"):
+        RiskConfig.model_validate(
+            {
+                "overrides": {
+                    "tw:0050": {"stop_loss_pct": "-0.10"},
+                    "TW:0050": {"stop_loss_pct": "-0.12"},
+                }
+            }
+        )
+
+
 def test_app_settings_defaults_and_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("STOCKPULSE_STORAGE_BACKEND", "gcs")
     monkeypatch.setenv("STOCKPULSE_GCS_BUCKET", "prod-bucket")

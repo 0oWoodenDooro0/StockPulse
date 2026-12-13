@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import logging
 import time
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
@@ -23,6 +24,7 @@ from stockpulse.storage import StorageBackend
 
 TWSE_MIS_URL = "https://mis.twse.com.tw/stock/api/getStockInfo.jsp"
 FINMIND_URL = "https://api.finmindtrade.com/api/v4/data"
+logger = logging.getLogger(__name__)
 
 
 def to_yfinance_ticker(market: Market, symbol: str, exchange: str = "") -> str:
@@ -147,6 +149,7 @@ def _build_yfinance_intraday_snapshot(
     ticker_str: str,
     max_retries: int,
     backoff_seconds: float,
+    expected_date: date | None = None,
 ) -> IntradaySnapshot:
     def _fetch() -> tuple[pd.DataFrame, pd.DataFrame]:
         ticker = yf_module.Ticker(ticker_str)
@@ -171,6 +174,19 @@ def _build_yfinance_intraday_snapshot(
     as_of = last_ts.to_pydatetime() if hasattr(last_ts, "to_pydatetime") else datetime.now()
     if as_of.tzinfo is None:
         as_of = as_of.replace(tzinfo=ZoneInfo(market.timezone_name))
+
+    if expected_date is not None and as_of.date() != expected_date:
+        raise ValueError(
+            f"Stale intraday snapshot for {ticker_str}: got {as_of.date().isoformat()}, "
+            f"expected {expected_date.isoformat()}"
+        )
+    if len(window_bars) < 2:
+        logger.warning(
+            "Incomplete 1h intraday bar window for %s (bars=%d, as_of=%s)",
+            ticker_str,
+            len(window_bars),
+            as_of.isoformat(),
+        )
 
     today_date = as_of.date()
     prev_rows = daily[daily["date"] < today_date]
@@ -203,7 +219,9 @@ class MarketDataProvider(Protocol):
         self, symbol: str, start: date, end: date, exchange: str = ""
     ) -> pd.DataFrame: ...
 
-    def fetch_intraday_snapshot(self, symbol: str, exchange: str = "") -> IntradaySnapshot: ...
+    def fetch_intraday_snapshot(
+        self, symbol: str, exchange: str = "", expected_date: date | None = None
+    ) -> IntradaySnapshot: ...
 
 
 class USMarketProvider:
@@ -233,7 +251,9 @@ class USMarketProvider:
             backoff_seconds=self._backoff_seconds,
         )
 
-    def fetch_intraday_snapshot(self, symbol: str, exchange: str = "") -> IntradaySnapshot:
+    def fetch_intraday_snapshot(
+        self, symbol: str, exchange: str = "", expected_date: date | None = None
+    ) -> IntradaySnapshot:
         ticker_str = to_yfinance_ticker(Market.US, symbol, exchange=exchange)
         return _build_yfinance_intraday_snapshot(
             yf_module=self._yf,
@@ -242,6 +262,7 @@ class USMarketProvider:
             ticker_str=ticker_str,
             max_retries=self._max_retries,
             backoff_seconds=self._backoff_seconds,
+            expected_date=expected_date,
         )
 
 
@@ -315,6 +336,7 @@ class TWMarketProvider:
             ticker_str=ticker_str,
             max_retries=self._max_retries,
             backoff_seconds=self._backoff_seconds,
+            expected_date=expected_date,
         )
 
     def _fetch_twse_mis_snapshot(
@@ -417,42 +439,51 @@ class TWMarketProvider:
         return pd.DataFrame(records, columns=CHIPS_COLUMNS)
 
     def fetch_margin_balance(self, symbol: str, start: date, end: date) -> pd.DataFrame:
-        """Fetch TW margin purchase and short sale balances via FinMind."""
+        """Fetch TW margin purchase and short sale balances via FinMind (denominated in lots / 張).
+
+        Missing balances or first-row changes without yesterday's balance are preserved as NaN
+        rather than silently coerced to 0 so downstream feature engineering handles missingness.
+        """
         rows = self._query_finmind("TaiwanStockMarginPurchaseShortSale", symbol, start, end)
         if not rows:
             return pd.DataFrame(columns=MARGIN_COLUMNS)
 
+        def _opt_float(val: object) -> float:
+            if val is None or val == "":
+                return float("nan")
+            return float(val)
+
         records: list[dict[str, object]] = []
         for row in rows:
-            margin_today = int(row.get("MarginPurchaseTodayBalance", 0))
-            short_today = int(row.get("ShortSaleTodayBalance", 0))
-            margin_yest = row.get("MarginPurchaseYesterdayBalance")
-            short_yest = row.get("ShortSaleYesterdayBalance")
+            margin_today = _opt_float(row.get("MarginPurchaseTodayBalance"))
+            short_today = _opt_float(row.get("ShortSaleTodayBalance"))
+            margin_yest = _opt_float(row.get("MarginPurchaseYesterdayBalance"))
+            short_yest = _opt_float(row.get("ShortSaleYesterdayBalance"))
             records.append(
                 {
                     "date": date.fromisoformat(str(row["date"])),
                     "margin_balance": margin_today,
                     "margin_balance_change": (
-                        margin_today - int(margin_yest) if margin_yest is not None else None
+                        margin_today - margin_yest
+                        if pd.notna(margin_today) and pd.notna(margin_yest)
+                        else float("nan")
                     ),
                     "short_balance": short_today,
                     "short_balance_change": (
-                        short_today - int(short_yest) if short_yest is not None else None
+                        short_today - short_yest
+                        if pd.notna(short_today) and pd.notna(short_yest)
+                        else float("nan")
                     ),
                 }
             )
 
         df = pd.DataFrame(records).sort_values("date").reset_index(drop=True)
         if df["margin_balance_change"].isna().any():
-            fallback_margin = df["margin_balance"].diff().fillna(0).astype(int)
-            df["margin_balance_change"] = (
-                df["margin_balance_change"].fillna(fallback_margin).astype(int)
-            )
+            fallback_margin = df["margin_balance"].diff()
+            df["margin_balance_change"] = df["margin_balance_change"].fillna(fallback_margin)
         if df["short_balance_change"].isna().any():
-            fallback_short = df["short_balance"].diff().fillna(0).astype(int)
-            df["short_balance_change"] = (
-                df["short_balance_change"].fillna(fallback_short).astype(int)
-            )
+            fallback_short = df["short_balance"].diff()
+            df["short_balance_change"] = df["short_balance_change"].fillna(fallback_short)
         return df[MARGIN_COLUMNS]
 
 
@@ -490,6 +521,10 @@ class CachedMarketDataProvider:
             self._storage.write_text(key, df.to_csv(index=False))
         return df
 
-    def fetch_intraday_snapshot(self, symbol: str, exchange: str = "") -> IntradaySnapshot:
+    def fetch_intraday_snapshot(
+        self, symbol: str, exchange: str = "", expected_date: date | None = None
+    ) -> IntradaySnapshot:
         # Intraday 1h snapshots are live observations and are never served stale from cache.
-        return self._provider.fetch_intraday_snapshot(symbol, exchange=exchange)
+        return self._provider.fetch_intraday_snapshot(
+            symbol, exchange=exchange, expected_date=expected_date
+        )

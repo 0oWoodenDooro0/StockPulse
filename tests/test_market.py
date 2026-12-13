@@ -353,6 +353,50 @@ def test_tw_market_provider_rejects_stale_mis_date_and_falls_back_to_yfinance() 
     assert snap.price_1h == Decimal("1020.0")
 
 
+def test_tw_market_provider_preserves_nan_for_missing_margin_balance_and_first_row() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "TaiwanStockMarginPurchaseShortSale" in str(request.url.params.get("dataset", "")):
+            return httpx.Response(
+                200,
+                json={
+                    "status": 200,
+                    "data": [
+                        {
+                            "date": "2026-07-07",
+                            "MarginPurchaseTodayBalance": 12000,
+                            "ShortSaleTodayBalance": None,
+                        },
+                        {
+                            "date": "2026-07-08",
+                            "MarginPurchaseTodayBalance": 12300,
+                            "ShortSaleTodayBalance": 760,
+                        },
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    provider = TWMarketProvider(
+        yf_module=_FakeYFinance(),
+        http_client=client,
+        max_retries=1,
+        backoff_seconds=0.0,
+    )
+
+    margin = provider.fetch_margin_balance("2330", date(2026, 7, 1), date(2026, 7, 8))
+    assert pd.isna(margin.iloc[0]["margin_balance_change"])
+    assert pd.isna(margin.iloc[0]["short_balance"])
+    assert pd.isna(margin.iloc[0]["short_balance_change"])
+    assert float(margin.iloc[1]["margin_balance_change"]) == pytest.approx(300.0)
+
+
+def test_yfinance_intraday_snapshot_rejects_stale_expected_date() -> None:
+    provider = USMarketProvider(yf_module=_FakeYFinance(), max_retries=1, backoff_seconds=0.0)
+    with pytest.raises(ValueError, match="Stale intraday snapshot"):
+        provider.fetch_intraday_snapshot("NVDA", expected_date=date(2026, 7, 9))
+
+
 def test_cached_provider_hits_storage_on_second_fetch(tmp_path: Path) -> None:
     fake_yf = _FakeYFinance()
     base = USMarketProvider(yf_module=fake_yf, max_retries=1, backoff_seconds=0.0)

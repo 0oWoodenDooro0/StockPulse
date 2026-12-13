@@ -45,9 +45,17 @@ train = [
 
 [dependency-groups]
 dev = [
+    "catboost>=1.2.7",
+    "google-cloud-storage>=2.19.0",
+    "google-genai>=1.0.0",
     "hypothesis>=6.122.0",
+    "lightgbm>=4.5.0",
+    "onnx>=1.17.0",
+    "onnxruntime>=1.20.1",
     "pytest>=8.3.4",
     "ruff>=0.9.0",
+    "scikit-learn>=1.6.1",
+    "shap>=0.46.0",
 ]
 
 [project.scripts]

@@ -2197,9 +2197,17 @@ train = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "catboost" },
+    { name = "google-cloud-storage" },
+    { name = "google-genai" },
     { name = "hypothesis" },
+    { name = "lightgbm" },
+    { name = "onnx" },
+    { name = "onnxruntime" },
     { name = "pytest" },
     { name = "ruff" },
+    { name = "scikit-learn" },
+    { name = "shap" },
 ]
 
 [package.metadata]
@@ -2233,9 +2241,17 @@ provides-extras = ["gcs", "inference", "train"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "catboost", specifier = ">=1.2.7" },
+    { name = "google-cloud-storage", specifier = ">=2.19.0" },
+    { name = "google-genai", specifier = ">=1.0.0" },
     { name = "hypothesis", specifier = ">=6.122.0" },
+    { name = "lightgbm", specifier = ">=4.5.0" },
+    { name = "onnx", specifier = ">=1.17.0" },
+    { name = "onnxruntime", specifier = ">=1.20.1" },
     { name = "pytest", specifier = ">=8.3.4" },
     { name = "ruff", specifier = ">=0.9.0" },
+    { name = "scikit-learn", specifier = ">=1.6.1" },
+    { name = "shap", specifier = ">=0.46.0" },
 ]
 
 [[package]]
