@@ -2,6 +2,7 @@ from stockpulse.market.calendar import TradingCalendar
 from stockpulse.market.models import (
     CHIPS_COLUMNS,
     DAILY_BAR_COLUMNS,
+    MARGIN_COLUMNS,
     IntradaySnapshot,
     MarketSessionInfo,
 )
@@ -16,6 +17,7 @@ from stockpulse.market.providers import (
 __all__ = [
     "CHIPS_COLUMNS",
     "DAILY_BAR_COLUMNS",
+    "MARGIN_COLUMNS",
     "CachedMarketDataProvider",
     "IntradaySnapshot",
     "MarketDataProvider",

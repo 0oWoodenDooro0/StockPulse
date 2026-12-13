@@ -75,6 +75,24 @@ def test_buy_and_sell_refuse_invalid_inputs_without_mutating_portfolio() -> None
     assert holding.total_cost == Decimal("1000")
 
 
+@pytest.mark.parametrize("bad", [Decimal("NaN"), Decimal("Infinity"), Decimal("-Infinity")])
+def test_risk_rejects_non_finite_decimals(bad: Decimal) -> None:
+    pf = PortfolioConfig()
+    pf, holding = apply_buy(pf, Market.US, "NVDA", Decimal("10"), Decimal("100"))
+    cfg = RiskConfig()
+
+    with pytest.raises(ValueError, match="finite"):
+        apply_buy(pf, Market.US, "NVDA", bad, Decimal("100"))
+    with pytest.raises(ValueError, match="finite"):
+        apply_buy(pf, Market.US, "NVDA", Decimal("1"), Decimal("100"), fee=bad)
+    with pytest.raises(ValueError, match="finite"):
+        apply_sell(pf, Market.US, "NVDA", Decimal("1"), bad)
+    with pytest.raises(ValueError, match="finite"):
+        evaluate_position_risk(holding, bad, Decimal("1000"), cfg)
+    with pytest.raises(ValueError, match="finite"):
+        evaluate_position_risk(holding, Decimal("100"), bad, cfg)
+
+
 def test_evaluate_position_risk_flags_and_guardrail_override() -> None:
     holding = HoldingPosition(
         market=Market.US,

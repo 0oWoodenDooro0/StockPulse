@@ -144,6 +144,37 @@ def test_risk_config_resolves_symbol_override() -> None:
     assert risk.rule_for(Market.TW, "2330").stop_loss_pct == Decimal("-0.08")
 
 
+def test_risk_config_partial_override_inherits_custom_defaults_and_normalizes_keys(
+    tmp_path: Path,
+) -> None:
+    risk = RiskConfig.model_validate(
+        {
+            "defaults": {
+                "stop_loss_pct": "-0.10",
+                "trailing_stop_pct": "-0.05",
+                "max_position_weight": "0.20",
+            },
+            "overrides": {
+                "tw:0050": {
+                    "stop_loss_pct": "-0.15",
+                }
+            },
+        }
+    )
+    resolved = risk.rule_for(Market.TW, "0050")
+    assert resolved.stop_loss_pct == Decimal("-0.15")
+    assert resolved.trailing_stop_pct == Decimal("-0.05")
+    assert resolved.max_position_weight == Decimal("0.20")
+
+    storage = LocalStorage(tmp_path)
+    save_risk_config(storage, risk)
+    reloaded = load_risk_config(storage)
+    reloaded_rule = reloaded.rule_for(Market.TW, "0050")
+    assert reloaded_rule.stop_loss_pct == Decimal("-0.15")
+    assert reloaded_rule.trailing_stop_pct == Decimal("-0.05")
+    assert reloaded_rule.max_position_weight == Decimal("0.20")
+
+
 def test_app_settings_defaults_and_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("STOCKPULSE_STORAGE_BACKEND", "gcs")
     monkeypatch.setenv("STOCKPULSE_GCS_BUCKET", "prod-bucket")

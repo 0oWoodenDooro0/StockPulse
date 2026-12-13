@@ -9,6 +9,13 @@ from stockpulse.config import Market
 
 DAILY_BAR_COLUMNS = ["date", "open", "high", "low", "close", "volume"]
 CHIPS_COLUMNS = ["date", "foreign_net", "trust_net", "dealer_net"]
+MARGIN_COLUMNS = [
+    "date",
+    "margin_balance",
+    "margin_balance_change",
+    "short_balance",
+    "short_balance_change",
+]
 
 
 class MarketSessionInfo(BaseModel):

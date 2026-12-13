@@ -45,13 +45,13 @@ class PositionRiskAssessment(BaseModel):
 
 
 def _validate_positive(name: str, value: Decimal) -> None:
-    if value <= Decimal("0"):
-        raise ValueError(f"{name} must be strictly positive, got {value}")
+    if not value.is_finite() or value <= Decimal("0"):
+        raise ValueError(f"{name} must be a finite strictly positive number, got {value}")
 
 
 def _validate_non_negative(name: str, value: Decimal) -> None:
-    if value < Decimal("0"):
-        raise ValueError(f"{name} must be non-negative, got {value}")
+    if not value.is_finite() or value < Decimal("0"):
+        raise ValueError(f"{name} must be a finite non-negative number, got {value}")
 
 
 def apply_buy(

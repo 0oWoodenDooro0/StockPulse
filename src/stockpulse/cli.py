@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import date
 from decimal import Decimal, InvalidOperation
+from typing import Literal
 
 import typer
 from rich.console import Console
@@ -63,9 +64,12 @@ def _parse_market(value: str) -> Market:
 
 def _parse_decimal(name: str, value: str) -> Decimal:
     try:
-        return Decimal(value.strip())
+        parsed = Decimal(value.strip())
     except InvalidOperation as exc:
         raise typer.BadParameter(f"{name} must be a valid decimal number: {value!r}") from exc
+    if not parsed.is_finite():
+        raise typer.BadParameter(f"{name} must be a finite decimal number: {value!r}")
+    return parsed
 
 
 def _fmt_dec(val: Decimal) -> str:
@@ -285,27 +289,29 @@ def market_status(
     console.print(table)
 
 
-@sync_app.command("push")
-def sync_push() -> None:
-    """Push local config YAML files to configured GCS bucket."""
+def _sync_backends(direction: Literal["push", "pull"]) -> None:
     cfg = _settings()
     if not cfg.gcs_bucket:
         console.print("[red]Error:[/red] STOCKPULSE_GCS_BUCKET is not configured.")
         raise typer.Exit(code=1)
     local = LocalStorage(cfg.workspace_root)
     remote = GcsStorage(bucket_name=cfg.gcs_bucket, prefix=cfg.gcs_prefix)
-    synced = sync_storage(local, remote, [WATCHLIST_KEY, PORTFOLIO_KEY, RISK_KEY])
-    console.print(f"[green]Pushed to GCS:[/green] {synced}")
+    keys = [WATCHLIST_KEY, PORTFOLIO_KEY, RISK_KEY]
+    if direction == "push":
+        synced = sync_storage(local, remote, keys)
+        console.print(f"[green]Pushed to GCS:[/green] {synced}")
+    else:
+        synced = sync_storage(remote, local, keys)
+        console.print(f"[green]Pulled from GCS:[/green] {synced}")
+
+
+@sync_app.command("push")
+def sync_push() -> None:
+    """Push local config YAML files to configured GCS bucket."""
+    _sync_backends("push")
 
 
 @sync_app.command("pull")
 def sync_pull() -> None:
     """Pull config YAML files from configured GCS bucket to local workspace."""
-    cfg = _settings()
-    if not cfg.gcs_bucket:
-        console.print("[red]Error:[/red] STOCKPULSE_GCS_BUCKET is not configured.")
-        raise typer.Exit(code=1)
-    local = LocalStorage(cfg.workspace_root)
-    remote = GcsStorage(bucket_name=cfg.gcs_bucket, prefix=cfg.gcs_prefix)
-    synced = sync_storage(remote, local, [WATCHLIST_KEY, PORTFOLIO_KEY, RISK_KEY])
-    console.print(f"[green]Pulled from GCS:[/green] {synced}")
+    _sync_backends("pull")

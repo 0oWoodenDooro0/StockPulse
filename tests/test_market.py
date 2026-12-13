@@ -12,6 +12,7 @@ import pytest
 
 from stockpulse.config import Market
 from stockpulse.market import (
+    MARGIN_COLUMNS,
     CachedMarketDataProvider,
     TradingCalendar,
     TWMarketProvider,
@@ -187,12 +188,14 @@ def test_tw_market_provider_fetches_twse_quote_and_finmind_chips() -> None:
         backoff_seconds=0.0,
     )
 
-    snap = provider.fetch_intraday_snapshot("2330", exchange="TWSE")
+    snap = provider.fetch_intraday_snapshot(
+        "2330", exchange="TWSE", expected_date=date(2026, 7, 8)
+    )
     assert snap.market is Market.TW
     assert snap.prev_close == Decimal("1000.00")
     assert snap.open_price == Decimal("1010.00")
     assert snap.price_1h == Decimal("1020.10")
-    assert snap.volume_1h == 15200
+    assert snap.volume_1h == 15_200_000
     assert snap.gap_from_prev_close_pct == Decimal("0.01")
     assert snap.change_from_open_pct == Decimal("0.01")
     assert snap.source == "twse_mis"
@@ -202,6 +205,152 @@ def test_tw_market_provider_fetches_twse_quote_and_finmind_chips() -> None:
     assert int(chips.iloc[0]["foreign_net"]) == 15000
     assert int(chips.iloc[0]["trust_net"]) == 2000
     assert int(chips.iloc[0]["dealer_net"]) == -1000
+
+
+def test_tw_market_provider_fetches_margin_balance_with_and_without_yesterday() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "TaiwanStockMarginPurchaseShortSale" in str(request.url.params.get("dataset", "")):
+            return httpx.Response(
+                200,
+                json={
+                    "status": 200,
+                    "data": [
+                        {
+                            "date": "2026-07-07",
+                            "MarginPurchaseTodayBalance": 12000,
+                            "MarginPurchaseYesterdayBalance": 11500,
+                            "ShortSaleTodayBalance": 800,
+                            "ShortSaleYesterdayBalance": 850,
+                        },
+                        {
+                            "date": "2026-07-08",
+                            "MarginPurchaseTodayBalance": 12300,
+                            "ShortSaleTodayBalance": 760,
+                        },
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    provider = TWMarketProvider(
+        yf_module=_FakeYFinance(),
+        http_client=client,
+        max_retries=1,
+        backoff_seconds=0.0,
+    )
+
+    margin = provider.fetch_margin_balance("2330", date(2026, 7, 1), date(2026, 7, 8))
+    assert list(margin.columns) == MARGIN_COLUMNS
+    assert len(margin) == 2
+    assert int(margin.iloc[0]["margin_balance"]) == 12000
+    assert int(margin.iloc[0]["margin_balance_change"]) == 500
+    assert int(margin.iloc[0]["short_balance"]) == 800
+    assert int(margin.iloc[0]["short_balance_change"]) == -50
+    # Second row omits yesterday balance -> falls back to diff()
+    assert int(margin.iloc[1]["margin_balance_change"]) == 300
+    assert int(margin.iloc[1]["short_balance_change"]) == -40
+
+
+def test_yfinance_intraday_snapshot_excludes_bars_after_1h_window() -> None:
+    class _LateBarsTicker:
+        def history(self, **kwargs: Any) -> pd.DataFrame:
+            if kwargs.get("interval") == "5m":
+                idx = pd.DatetimeIndex(
+                    [
+                        datetime(2026, 7, 8, 9, 30, tzinfo=ZoneInfo("America/New_York")),
+                        datetime(2026, 7, 8, 10, 25, tzinfo=ZoneInfo("America/New_York")),
+                        datetime(2026, 7, 8, 11, 0, tzinfo=ZoneInfo("America/New_York")),
+                        datetime(2026, 7, 8, 14, 0, tzinfo=ZoneInfo("America/New_York")),
+                    ]
+                )
+                return pd.DataFrame(
+                    {
+                        "Open": [100.0, 101.0, 110.0, 120.0],
+                        "High": [102.0, 103.0, 115.0, 125.0],
+                        "Low": [99.5, 100.5, 95.0, 90.0],
+                        "Close": [101.0, 102.5, 114.0, 122.0],
+                        "Volume": [400_000, 250_000, 900_000, 1_500_000],
+                    },
+                    index=idx,
+                )
+            return _FakeTicker().history(**kwargs)
+
+    class _LateBarsYF:
+        def Ticker(self, symbol: str) -> _LateBarsTicker:  # noqa: N802
+            return _LateBarsTicker()
+
+    provider = USMarketProvider(yf_module=_LateBarsYF(), max_retries=1, backoff_seconds=0.0)
+    snap = provider.fetch_intraday_snapshot("NVDA")
+    assert snap.open_price == Decimal("100.0")
+    assert snap.price_1h == Decimal("102.5")
+    assert snap.high_1h == Decimal("103.0")
+    assert snap.low_1h == Decimal("99.5")
+    assert snap.volume_1h == 650_000
+    assert snap.as_of.hour == 10
+    assert snap.as_of.minute == 25
+
+
+def test_tw_market_provider_rejects_stale_mis_date_and_falls_back_to_yfinance() -> None:
+    def stale_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "msgArray": [
+                    {
+                        "c": "2330",
+                        "y": "1000.00",
+                        "o": "1010.00",
+                        "z": "1020.00",
+                        "h": "1025.00",
+                        "l": "1005.00",
+                        "v": "15200",
+                        "d": "20260707",  # Stale yesterday quote
+                        "t": "13:30:00",
+                    }
+                ]
+            },
+        )
+
+    class _TwFallbackTicker:
+        def history(self, **kwargs: Any) -> pd.DataFrame:
+            if kwargs.get("interval") == "5m":
+                idx = pd.DatetimeIndex(
+                    [
+                        datetime(2026, 7, 8, 9, 0, tzinfo=ZoneInfo("Asia/Taipei")),
+                        datetime(2026, 7, 8, 9, 55, tzinfo=ZoneInfo("Asia/Taipei")),
+                    ]
+                )
+                return pd.DataFrame(
+                    {
+                        "Open": [1010.0, 1015.0],
+                        "High": [1018.0, 1022.0],
+                        "Low": [1008.0, 1012.0],
+                        "Close": [1015.0, 1020.0],
+                        "Volume": [1_000_000, 500_000],
+                    },
+                    index=idx,
+                )
+            return _FakeTicker().history(**kwargs)
+
+    class _TwFallbackYF:
+        def Ticker(self, symbol: str) -> _TwFallbackTicker:  # noqa: N802
+            return _TwFallbackTicker()
+
+    client = httpx.Client(transport=httpx.MockTransport(stale_handler))
+    provider = TWMarketProvider(
+        yf_module=_TwFallbackYF(),
+        http_client=client,
+        max_retries=1,
+        backoff_seconds=0.0,
+    )
+
+    snap = provider.fetch_intraday_snapshot(
+        "2330", exchange="TWSE", expected_date=date(2026, 7, 8)
+    )
+    assert snap.source == "yfinance"
+    assert snap.volume_1h == 1_500_000
+    assert snap.price_1h == Decimal("1020.0")
 
 
 def test_cached_provider_hits_storage_on_second_fetch(tmp_path: Path) -> None:

@@ -63,3 +63,15 @@ def test_cli_market_status_for_known_trading_day_and_holiday() -> None:
     res_hol = runner.invoke(app, ["market", "status", "--date", "2026-01-01"])
     assert res_hol.exit_code == 0
     assert "CLOSED" in res_hol.stdout
+
+
+def test_cli_rejects_non_finite_decimals(tmp_path: Path) -> None:
+    env = {"STOCKPULSE_WORKSPACE_ROOT": str(tmp_path)}
+    runner.invoke(app, ["init"], env=env)
+
+    for bad in ("NaN", "Infinity", "-Infinity"):
+        res = runner.invoke(
+            app, ["portfolio", "buy", "--", "US", "AAPL", bad, "100"], env=env
+        )
+        assert res.exit_code != 0
+        assert "finite" in res.output

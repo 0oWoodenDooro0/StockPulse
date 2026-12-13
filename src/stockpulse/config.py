@@ -128,6 +128,18 @@ class PortfolioConfig(BaseModel):
         return None
 
 
+def _validate_stop_threshold(value: Decimal) -> Decimal:
+    if not value.is_finite() or value >= Decimal("0") or value <= Decimal("-1"):
+        raise ValueError("Stop thresholds must be strictly between -1 and 0")
+    return value
+
+
+def _validate_position_weight(value: Decimal) -> Decimal:
+    if not value.is_finite() or value <= Decimal("0") or value > Decimal("1"):
+        raise ValueError("max_position_weight must be in (0, 1]")
+    return value
+
+
 class RiskRule(BaseModel):
     stop_loss_pct: Decimal = Decimal("-0.08")
     trailing_stop_pct: Decimal = Decimal("-0.06")
@@ -136,25 +148,60 @@ class RiskRule(BaseModel):
     @field_validator("stop_loss_pct", "trailing_stop_pct")
     @classmethod
     def _must_be_negative(cls, value: Decimal) -> Decimal:
-        if value >= Decimal("0") or value <= Decimal("-1"):
-            raise ValueError("Stop thresholds must be strictly between -1 and 0")
-        return value
+        return _validate_stop_threshold(value)
 
     @field_validator("max_position_weight")
     @classmethod
     def _valid_weight(cls, value: Decimal) -> Decimal:
-        if value <= Decimal("0") or value > Decimal("1"):
-            raise ValueError("max_position_weight must be in (0, 1]")
-        return value
+        return _validate_position_weight(value)
+
+
+class RiskRuleOverride(BaseModel):
+    stop_loss_pct: Decimal | None = None
+    trailing_stop_pct: Decimal | None = None
+    max_position_weight: Decimal | None = None
+
+    @field_validator("stop_loss_pct", "trailing_stop_pct")
+    @classmethod
+    def _must_be_negative(cls, value: Decimal | None) -> Decimal | None:
+        return _validate_stop_threshold(value) if value is not None else None
+
+    @field_validator("max_position_weight")
+    @classmethod
+    def _valid_weight(cls, value: Decimal | None) -> Decimal | None:
+        return _validate_position_weight(value) if value is not None else None
 
 
 class RiskConfig(BaseModel):
     defaults: RiskRule = Field(default_factory=RiskRule)
-    overrides: dict[str, RiskRule] = Field(default_factory=dict)
+    overrides: dict[str, RiskRuleOverride] = Field(default_factory=dict)
+
+    @field_validator("overrides")
+    @classmethod
+    def _normalize_override_keys(
+        cls, value: dict[str, RiskRuleOverride]
+    ) -> dict[str, RiskRuleOverride]:
+        normalized: dict[str, RiskRuleOverride] = {}
+        for raw_key, override in value.items():
+            market_part, sep, symbol_part = raw_key.partition(":")
+            if not sep:
+                raise ValueError(
+                    f"Risk override key must be '<MARKET>:<SYMBOL>', got {raw_key!r}"
+                )
+            mkt = Market(market_part.strip().upper())
+            sym = normalize_symbol(symbol_part)
+            normalized[f"{mkt.value}:{sym}"] = override
+        return normalized
 
     def rule_for(self, market: Market, symbol: str) -> RiskRule:
         key = f"{market.value}:{normalize_symbol(symbol)}"
-        return self.overrides.get(key, self.defaults)
+        override = self.overrides.get(key)
+        if override is None:
+            return self.defaults
+        updates = override.model_dump(exclude_none=True)
+        if not updates:
+            return self.defaults
+        return self.defaults.model_copy(update=updates)
 
 
 class AppSettings(BaseSettings):
@@ -240,5 +287,5 @@ def load_risk_config(storage: StorageBackend, key: str = RISK_KEY) -> RiskConfig
 
 
 def save_risk_config(storage: StorageBackend, config: RiskConfig, key: str = RISK_KEY) -> None:
-    payload = _serialize_decimals(config.model_dump(mode="python"))
+    payload = _serialize_decimals(config.model_dump(mode="python", exclude_none=True))
     storage.write_text(key, _dump_yaml(payload))

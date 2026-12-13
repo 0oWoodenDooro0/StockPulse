@@ -156,3 +156,13 @@ flowchart TD
 ### Phase 4：預測日誌、自動回填績效週報與 Cloud Run 容器化
 - 實作 SQLite 預測日誌、1d/5d 自動對帳回填與週五漂移監控警示。
 - 撰寫多階段輕量 `Dockerfile`（ONNX 推論）、`stockcli sync`（GCS 同步）與 `deploy/gcp_setup.sh`（GCP Cloud Run Jobs + Cloud Scheduler 雙時區排程腳本）。
+
+---
+
+## 5. Tracked Phase 2–3 Follow-ups
+
+1. **Daily `peak_price` persistence update hook**: During scheduled `stockcli run` executions, persist updated `HoldingPosition.peak_price` back to `portfolio.yaml` (or storage) whenever `current_price > holding.peak_price` so trailing-stop tracking stays accurate across sessions.
+2. **Cross-currency FX / per-market denominator policy for `OVERWEIGHT`**: Define whether `total_market_value` for `OVERWEIGHT` evaluation is computed per-market (TWD vs USD separately) or converted to a single base currency via an FX rate provider before summing.
+3. **20-day intraday relative volume ratio feature**: Implement the 20-day historical same-window (+1h) relative volume ratio (`volume_1h / avg_volume_1h_20d`) in Phase 2 feature engineering.
+4. **`auto_adjust` alignment for ex-dividend daily vs intraday bars**: Align `prev_close` / daily history (`auto_adjust=True` vs `auto_adjust=False`) on ex-dividend dates so `gap_from_prev_close_pct` and daily features remain consistent with unadjusted intraday quotes.
+5. **`AppSettings.data_dir` / `config_dir` wiring**: Either wire `AppSettings.data_dir` and `AppSettings.config_dir` into storage key resolution or remove the unused fields in a future cleanup.

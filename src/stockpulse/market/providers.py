@@ -13,7 +13,12 @@ import pandas as pd
 import yfinance as yf
 
 from stockpulse.config import Market, normalize_symbol
-from stockpulse.market.models import CHIPS_COLUMNS, DAILY_BAR_COLUMNS, IntradaySnapshot
+from stockpulse.market.models import (
+    CHIPS_COLUMNS,
+    DAILY_BAR_COLUMNS,
+    MARGIN_COLUMNS,
+    IntradaySnapshot,
+)
 from stockpulse.storage import StorageBackend
 
 TWSE_MIS_URL = "https://mis.twse.com.tw/stock/api/getStockInfo.jsp"
@@ -78,6 +83,63 @@ def _pct_change(current: Decimal, base: Decimal) -> Decimal:
     return (current - base) / base
 
 
+def _fetch_yfinance_daily_history(
+    yf_module: Any,
+    market: Market,
+    symbol: str,
+    start: date,
+    end: date,
+    exchange: str,
+    max_retries: int,
+    backoff_seconds: float,
+) -> pd.DataFrame:
+    ticker_str = to_yfinance_ticker(market, symbol, exchange=exchange)
+    end_exclusive = end + timedelta(days=1)
+
+    def _fetch() -> pd.DataFrame:
+        return yf_module.Ticker(ticker_str).history(
+            start=start.isoformat(),
+            end=end_exclusive.isoformat(),
+            interval="1d",
+            auto_adjust=True,
+        )
+
+    raw = _with_retry(_fetch, max_retries, backoff_seconds)
+    return _standardize_daily_frame(raw)
+
+
+def _select_post_open_1h_bars(intraday_raw: pd.DataFrame, market: Market) -> pd.DataFrame:
+    """Restrict intraday bars strictly to the 1-hour regular post-open window."""
+    tz = ZoneInfo(market.timezone_name)
+    df = intraday_raw.copy()
+    idx = pd.to_datetime(df.index)
+    idx = idx.tz_localize(tz) if idx.tz is None else idx.tz_convert(tz)
+    df.index = idx
+    df = df.sort_index()
+
+    latest_date = df.index[-1].date()
+    session_bars = df[df.index.date == latest_date]
+    open_hour, open_minute = (9, 0) if market is Market.TW else (9, 30)
+    regular_open = datetime(
+        latest_date.year, latest_date.month, latest_date.day, open_hour, open_minute, tzinfo=tz
+    )
+    window_end = regular_open + timedelta(hours=1)
+
+    window_bars = session_bars[
+        (session_bars.index >= regular_open) & (session_bars.index < window_end)
+    ]
+    if window_bars.empty:
+        window_bars = session_bars[
+            (session_bars.index >= regular_open) & (session_bars.index <= window_end)
+        ]
+    if window_bars.empty:
+        first_ts = session_bars.index[0].to_pydatetime()
+        window_bars = session_bars[
+            (session_bars.index >= first_ts) & (session_bars.index < first_ts + timedelta(hours=1))
+        ]
+    return window_bars
+
+
 def _build_yfinance_intraday_snapshot(
     yf_module: Any,
     market: Market,
@@ -97,13 +159,15 @@ def _build_yfinance_intraday_snapshot(
     if intraday_raw is None or intraday_raw.empty:
         raise ValueError(f"No intraday data available for {ticker_str}")
 
-    open_price = _to_decimal(intraday_raw["Open"].iloc[0])
-    price_1h = _to_decimal(intraday_raw["Close"].iloc[-1])
-    high_1h = _to_decimal(intraday_raw["High"].max())
-    low_1h = _to_decimal(intraday_raw["Low"].min())
-    volume_1h = int(intraday_raw["Volume"].fillna(0).sum())
+    window_bars = _select_post_open_1h_bars(intraday_raw, market)
 
-    last_ts = intraday_raw.index[-1]
+    open_price = _to_decimal(window_bars["Open"].iloc[0])
+    price_1h = _to_decimal(window_bars["Close"].iloc[-1])
+    high_1h = _to_decimal(window_bars["High"].max())
+    low_1h = _to_decimal(window_bars["Low"].min())
+    volume_1h = int(window_bars["Volume"].fillna(0).sum())
+
+    last_ts = window_bars.index[-1]
     as_of = last_ts.to_pydatetime() if hasattr(last_ts, "to_pydatetime") else datetime.now()
     if as_of.tzinfo is None:
         as_of = as_of.replace(tzinfo=ZoneInfo(market.timezone_name))
@@ -158,19 +222,16 @@ class USMarketProvider:
     def fetch_daily_history(
         self, symbol: str, start: date, end: date, exchange: str = ""
     ) -> pd.DataFrame:
-        ticker_str = to_yfinance_ticker(Market.US, symbol, exchange=exchange)
-        end_exclusive = end + timedelta(days=1)
-
-        def _fetch() -> pd.DataFrame:
-            return self._yf.Ticker(ticker_str).history(
-                start=start.isoformat(),
-                end=end_exclusive.isoformat(),
-                interval="1d",
-                auto_adjust=True,
-            )
-
-        raw = _with_retry(_fetch, self._max_retries, self._backoff_seconds)
-        return _standardize_daily_frame(raw)
+        return _fetch_yfinance_daily_history(
+            yf_module=self._yf,
+            market=Market.US,
+            symbol=symbol,
+            start=start,
+            end=end,
+            exchange=exchange,
+            max_retries=self._max_retries,
+            backoff_seconds=self._backoff_seconds,
+        )
 
     def fetch_intraday_snapshot(self, symbol: str, exchange: str = "") -> IntradaySnapshot:
         ticker_str = to_yfinance_ticker(Market.US, symbol, exchange=exchange)
@@ -204,19 +265,16 @@ class TWMarketProvider:
     def fetch_daily_history(
         self, symbol: str, start: date, end: date, exchange: str = "TWSE"
     ) -> pd.DataFrame:
-        ticker_str = to_yfinance_ticker(Market.TW, symbol, exchange=exchange)
-        end_exclusive = end + timedelta(days=1)
-
-        def _fetch() -> pd.DataFrame:
-            return self._yf.Ticker(ticker_str).history(
-                start=start.isoformat(),
-                end=end_exclusive.isoformat(),
-                interval="1d",
-                auto_adjust=True,
-            )
-
-        raw = _with_retry(_fetch, self._max_retries, self._backoff_seconds)
-        return _standardize_daily_frame(raw)
+        return _fetch_yfinance_daily_history(
+            yf_module=self._yf,
+            market=Market.TW,
+            symbol=symbol,
+            start=start,
+            end=end,
+            exchange=exchange,
+            max_retries=self._max_retries,
+            backoff_seconds=self._backoff_seconds,
+        )
 
     def _parse_twse_price(self, entry: dict[str, Any], *keys: str) -> Decimal | None:
         for key in keys:
@@ -233,13 +291,17 @@ class TWMarketProvider:
                 continue
         return None
 
-    def fetch_intraday_snapshot(self, symbol: str, exchange: str = "TWSE") -> IntradaySnapshot:
+    def fetch_intraday_snapshot(
+        self, symbol: str, exchange: str = "TWSE", expected_date: date | None = None
+    ) -> IntradaySnapshot:
         norm_symbol = normalize_symbol(symbol)
         if not norm_symbol.startswith("^"):
             prefix = "otc" if exchange.strip().upper() == "TPEX" else "tse"
             ex_ch = f"{prefix}_{norm_symbol}.tw"
             try:
-                snap = self._fetch_twse_mis_snapshot(norm_symbol, ex_ch)
+                snap = self._fetch_twse_mis_snapshot(
+                    norm_symbol, ex_ch, expected_date=expected_date
+                )
                 if snap is not None:
                     return snap
             except Exception:
@@ -255,7 +317,9 @@ class TWMarketProvider:
             backoff_seconds=self._backoff_seconds,
         )
 
-    def _fetch_twse_mis_snapshot(self, symbol: str, ex_ch: str) -> IntradaySnapshot | None:
+    def _fetch_twse_mis_snapshot(
+        self, symbol: str, ex_ch: str, expected_date: date | None = None
+    ) -> IntradaySnapshot | None:
         def _req() -> dict[str, Any]:
             resp = self._http.get(TWSE_MIS_URL, params={"ex_ch": ex_ch, "json": "1"})
             resp.raise_for_status()
@@ -276,16 +340,19 @@ class TWMarketProvider:
             return None
         assert high_1h is not None and low_1h is not None
 
+        # TWSE MIS `v` is cumulative volume in lots (1000 shares); normalize to shares (股).
         vol_raw = str(entry.get("v", "0")).strip()
-        volume_1h = int(vol_raw) if vol_raw.isdigit() else 0
+        volume_1h = (int(vol_raw) * 1000) if vol_raw.isdigit() else 0
 
         d_str = str(entry.get("d", "")).strip()
         t_str = str(entry.get("t", "10:00:00")).strip()
         tz = ZoneInfo(Market.TW.timezone_name)
-        if len(d_str) == 8 and ":" in t_str:
-            as_of = datetime.strptime(f"{d_str} {t_str}", "%Y%m%d %H:%M:%S").replace(tzinfo=tz)
-        else:
-            as_of = datetime.now(tz=tz)
+        target_date = expected_date or datetime.now(tz=tz).date()
+        if len(d_str) != 8 or ":" not in t_str:
+            return None
+        as_of = datetime.strptime(f"{d_str} {t_str}", "%Y%m%d %H:%M:%S").replace(tzinfo=tz)
+        if as_of.date() != target_date:
+            return None
 
         return IntradaySnapshot(
             market=Market.TW,
@@ -302,13 +369,12 @@ class TWMarketProvider:
             source="twse_mis",
         )
 
-    def fetch_institutional_chips(
-        self, symbol: str, start: date, end: date
-    ) -> pd.DataFrame:
-        """Fetch TW institutional investor net buy/sell (foreign, trust, dealer) via FinMind."""
+    def _query_finmind(
+        self, dataset: str, symbol: str, start: date, end: date
+    ) -> list[dict[str, Any]]:
         norm_symbol = normalize_symbol(symbol)
         params: dict[str, str] = {
-            "dataset": "TaiwanStockInstitutionalInvestorsBuySell",
+            "dataset": dataset,
             "data_id": norm_symbol,
             "start_date": start.isoformat(),
             "end_date": end.isoformat(),
@@ -322,7 +388,13 @@ class TWMarketProvider:
             return dict(resp.json())
 
         payload = _with_retry(_req, self._max_retries, self._backoff_seconds)
-        rows = payload.get("data") or []
+        return list(payload.get("data") or [])
+
+    def fetch_institutional_chips(
+        self, symbol: str, start: date, end: date
+    ) -> pd.DataFrame:
+        """Fetch TW institutional investor net buy/sell (foreign, trust, dealer) via FinMind."""
+        rows = self._query_finmind("TaiwanStockInstitutionalInvestorsBuySell", symbol, start, end)
         if not rows:
             return pd.DataFrame(columns=CHIPS_COLUMNS)
 
@@ -343,6 +415,45 @@ class TWMarketProvider:
             {"date": date.fromisoformat(d), **vals} for d, vals in sorted(by_date.items())
         ]
         return pd.DataFrame(records, columns=CHIPS_COLUMNS)
+
+    def fetch_margin_balance(self, symbol: str, start: date, end: date) -> pd.DataFrame:
+        """Fetch TW margin purchase and short sale balances via FinMind."""
+        rows = self._query_finmind("TaiwanStockMarginPurchaseShortSale", symbol, start, end)
+        if not rows:
+            return pd.DataFrame(columns=MARGIN_COLUMNS)
+
+        records: list[dict[str, object]] = []
+        for row in rows:
+            margin_today = int(row.get("MarginPurchaseTodayBalance", 0))
+            short_today = int(row.get("ShortSaleTodayBalance", 0))
+            margin_yest = row.get("MarginPurchaseYesterdayBalance")
+            short_yest = row.get("ShortSaleYesterdayBalance")
+            records.append(
+                {
+                    "date": date.fromisoformat(str(row["date"])),
+                    "margin_balance": margin_today,
+                    "margin_balance_change": (
+                        margin_today - int(margin_yest) if margin_yest is not None else None
+                    ),
+                    "short_balance": short_today,
+                    "short_balance_change": (
+                        short_today - int(short_yest) if short_yest is not None else None
+                    ),
+                }
+            )
+
+        df = pd.DataFrame(records).sort_values("date").reset_index(drop=True)
+        if df["margin_balance_change"].isna().any():
+            fallback_margin = df["margin_balance"].diff().fillna(0).astype(int)
+            df["margin_balance_change"] = (
+                df["margin_balance_change"].fillna(fallback_margin).astype(int)
+            )
+        if df["short_balance_change"].isna().any():
+            fallback_short = df["short_balance"].diff().fillna(0).astype(int)
+            df["short_balance_change"] = (
+                df["short_balance_change"].fillna(fallback_short).astype(int)
+            )
+        return df[MARGIN_COLUMNS]
 
 
 class CachedMarketDataProvider:
