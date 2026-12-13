@@ -61,6 +61,7 @@ from stockpulse.market import (
     TradingCalendar,
     TWMarketProvider,
     USMarketProvider,
+    fetch_us_auxiliary_bars,
 )
 from stockpulse.notify import DiscordNotifier
 from stockpulse.risk import (
@@ -339,28 +340,11 @@ def run_daily_advisory(
         )
 
         # US macro regime (^VIX / ^TNX) & sector ETF bars; fall back gracefully when unavailable
-        vix_bars: pd.DataFrame | None = None
-        tnx_bars: pd.DataFrame | None = None
-        sector_bars_by_etf: dict[str, pd.DataFrame] = {}
-        if market is Market.US:
-            try:
-                vix_bars = mkt_provider.fetch_daily_history("^VIX", hist_start, target_date)
-            except Exception as exc:
-                logger.warning("Failed fetching ^VIX daily history: %s", exc)
-            try:
-                tnx_bars = mkt_provider.fetch_daily_history("^TNX", hist_start, target_date)
-            except Exception as exc:
-                logger.warning("Failed fetching ^TNX daily history: %s", exc)
-            required_etfs = sorted(
-                {etf for sym in symbol_order if (etf := resolve_us_sector_etf(sym)) is not None}
-            )
-            for etf in required_etfs:
-                try:
-                    etf_df = mkt_provider.fetch_daily_history(etf, hist_start, target_date)
-                    if not etf_df.empty:
-                        sector_bars_by_etf[etf] = etf_df
-                except Exception as exc:
-                    logger.warning("Failed fetching US sector ETF %s daily history: %s", etf, exc)
+        vix_bars, tnx_bars, sector_bars_by_etf = (
+            fetch_us_auxiliary_bars(mkt_provider, symbol_order, hist_start, target_date)
+            if market is Market.US
+            else (None, None, {})
+        )
 
         snapshots: dict[str, IntradaySnapshot] = {}
         bars_by_symbol: dict[str, pd.DataFrame] = {}

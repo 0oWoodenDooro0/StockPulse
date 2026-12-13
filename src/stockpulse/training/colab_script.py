@@ -9,8 +9,11 @@ from pathlib import Path
 import pandas as pd
 
 from stockpulse.config import Market, normalize_symbol
-from stockpulse.features import resolve_us_sector_etf
-from stockpulse.market.providers import TWMarketProvider, USMarketProvider
+from stockpulse.market.providers import (
+    TWMarketProvider,
+    USMarketProvider,
+    fetch_us_auxiliary_bars,
+)
 from stockpulse.storage.backend import LocalStorage
 from stockpulse.training.pipeline import EnsembleTrainer, TrainingConfig
 from stockpulse.training.universe import build_training_universe
@@ -78,30 +81,17 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     # US macro regime (^VIX / ^TNX) & sector ETF bars; fall back gracefully when unavailable
-    vix_bars: pd.DataFrame | None = None
-    tnx_bars: pd.DataFrame | None = None
-    sector_bars_by_etf: dict[str, pd.DataFrame] = {}
-    if market is Market.US:
-        try:
-            vix_bars = provider.fetch_daily_history("^VIX", start_date, end_date)
-        except Exception as exc:
-            print(f"[warn] skipping ^VIX daily history: {exc}")
-            vix_bars = None
-        try:
-            tnx_bars = provider.fetch_daily_history("^TNX", start_date, end_date)
-        except Exception as exc:
-            print(f"[warn] skipping ^TNX daily history: {exc}")
-            tnx_bars = None
-        required_etfs = sorted(
-            {etf for sym in symbols if (etf := resolve_us_sector_etf(sym)) is not None}
+    vix_bars, tnx_bars, sector_bars_by_etf = (
+        fetch_us_auxiliary_bars(
+            provider,
+            symbols,
+            start_date,
+            end_date,
+            warn_fn=lambda msg: print(f"[warn] {msg}"),
         )
-        for etf in required_etfs:
-            try:
-                etf_df = provider.fetch_daily_history(etf, start_date, end_date)
-                if not etf_df.empty:
-                    sector_bars_by_etf[etf] = etf_df
-            except Exception as exc:
-                print(f"[warn] skipping sector ETF {etf} daily history: {exc}")
+        if market is Market.US
+        else (None, None, {})
+    )
 
     panel_by_symbol: dict[str, pd.DataFrame] = {}
     chips_by_symbol: dict[str, pd.DataFrame] = {}

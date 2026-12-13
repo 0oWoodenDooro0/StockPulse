@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from stockpulse.cli import app
+from stockpulse.config import Market
 
 runner = CliRunner()
 
@@ -233,4 +235,93 @@ def test_cli_train_colab_non_dry_run_promotes_and_updates_active_version(
         env=env,
     )
     assert res_bad_auth.exit_code != 0
+
+
+def test_cli_train_local_us_fetches_auxiliary_bars_and_tw_skips_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import date
+    from types import SimpleNamespace
+
+    import pandas as pd
+
+    from stockpulse import cli as cli_mod
+
+    env = {"STOCKPULSE_WORKSPACE_ROOT": str(tmp_path)}
+    assert runner.invoke(app, ["init"], env=env).exit_code == 0
+
+    fetched_symbols: list[str] = []
+    captured_kwargs: dict[str, object] = {}
+
+    def _bar_df(close: float) -> pd.DataFrame:
+        return pd.DataFrame(
+            {
+                "date": [date(2026, 7, 8)],
+                "open": [close],
+                "high": [close + 1.0],
+                "low": [close - 1.0],
+                "close": [close],
+                "volume": [1000.0],
+            }
+        )
+
+    class _DummyProvider:
+        def fetch_daily_history(
+            self, symbol: str, start: date, end: date, exchange: str = ""
+        ) -> pd.DataFrame:
+            fetched_symbols.append(symbol)
+            if symbol == "^TNX":
+                raise RuntimeError("tnx unavailable")
+            return _bar_df(100.0)
+
+        def fetch_intraday_snapshot(
+            self, symbol: str, exchange: str = "", expected_date: date | None = None
+        ) -> object:
+            raise NotImplementedError
+
+    class _CapturingTrainer:
+        def __init__(self, *, storage: object, config: object) -> None:
+            pass
+
+        def train_from_panel(self, **kwargs: object) -> object:
+            captured_kwargs.clear()
+            captured_kwargs.update(kwargs)
+            return SimpleNamespace(
+                promoted=True,
+                version="v_local",
+                report=SimpleNamespace(oos_ic_5d=0.05, oos_brier_5d=0.22, oos_accuracy_5d=0.55),
+                rejection_reasons=[],
+            )
+
+    monkeypatch.setattr(
+        cli_mod, "build_market_provider", lambda mkt, cfg, storage: _DummyProvider()
+    )
+    monkeypatch.setattr(
+        cli_mod,
+        "build_training_universe",
+        lambda mkt, watchlist=None: ["NVDA", "GOOGL"] if mkt is Market.US else ["2330"],
+    )
+    monkeypatch.setattr(cli_mod, "EnsembleTrainer", _CapturingTrainer)
+
+    res_us = runner.invoke(
+        app, ["train", "--market", "us", "--local", "--version", "v_local"], env=env
+    )
+    assert res_us.exit_code == 0, res_us.output
+    assert {"^VIX", "^TNX", "XLK", "XLC"}.issubset(set(fetched_symbols))
+    assert captured_kwargs["vix_bars"] is not None
+    assert captured_kwargs["tnx_bars"] is None
+    sector_map = captured_kwargs["sector_bars_by_etf"]
+    assert isinstance(sector_map, dict)
+    assert set(sector_map.keys()) == {"XLK", "XLC"}
+
+    fetched_symbols.clear()
+    res_tw = runner.invoke(
+        app, ["train", "--market", "tw", "--local", "--version", "v_local_tw"], env=env
+    )
+    assert res_tw.exit_code == 0, res_tw.output
+    assert "^VIX" not in fetched_symbols
+    assert "^TNX" not in fetched_symbols
+    assert captured_kwargs["vix_bars"] is None
+    assert captured_kwargs["tnx_bars"] is None
+    assert captured_kwargs["sector_bars_by_etf"] is None
 

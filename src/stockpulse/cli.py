@@ -27,9 +27,8 @@ from stockpulse.config import (
     save_risk_config,
     save_watchlist,
 )
-from stockpulse.features import resolve_us_sector_etf
 from stockpulse.journal import JOURNAL_STORAGE_KEY, PredictionJournal
-from stockpulse.market import TradingCalendar
+from stockpulse.market import TradingCalendar, fetch_us_auxiliary_bars
 from stockpulse.notify import format_dry_run_summary
 from stockpulse.pipeline import build_market_provider, run_daily_advisory
 from stockpulse.risk import apply_buy, apply_sell
@@ -486,30 +485,11 @@ def train_models(
             benchmark = watchlist.for_market(mkt).benchmark
             benchmark_bars = provider.fetch_daily_history(benchmark, start_d, end_d)
             # US macro regime (^VIX / ^TNX) & sector ETF bars; fall back gracefully when unavailable
-            vix_bars: object = None
-            tnx_bars: object = None
-            sector_bars_by_etf: dict[str, object] = {}
-            if mkt is Market.US:
-                try:
-                    vix_bars = provider.fetch_daily_history("^VIX", start_d, end_d)
-                except Exception as exc:
-                    logger.warning("Failed to fetch ^VIX daily history: %s", exc)
-                try:
-                    tnx_bars = provider.fetch_daily_history("^TNX", start_d, end_d)
-                except Exception as exc:
-                    logger.warning("Failed to fetch ^TNX daily history: %s", exc)
-                required_etfs = sorted(
-                    {etf for sym in symbols if (etf := resolve_us_sector_etf(sym)) is not None}
-                )
-                for etf in required_etfs:
-                    try:
-                        etf_df = provider.fetch_daily_history(etf, start_d, end_d)
-                        if not etf_df.empty:
-                            sector_bars_by_etf[etf] = etf_df
-                    except Exception as exc:
-                        logger.warning(
-                            "Failed to fetch US sector ETF %s daily history: %s", etf, exc
-                        )
+            vix_bars, tnx_bars, sector_bars_by_etf = (
+                fetch_us_auxiliary_bars(provider, symbols, start_d, end_d)
+                if mkt is Market.US
+                else (None, None, {})
+            )
             panel: dict[str, object] = {}
             chips_by_symbol: dict[str, object] = {}
             margin_by_symbol: dict[str, object] = {}
@@ -543,9 +523,9 @@ def train_models(
                 benchmark_bars=benchmark_bars,
                 chips_by_symbol=chips_by_symbol or None,  # type: ignore[arg-type]
                 margin_by_symbol=margin_by_symbol or None,  # type: ignore[arg-type]
-                vix_bars=vix_bars,  # type: ignore[arg-type]
-                tnx_bars=tnx_bars,  # type: ignore[arg-type]
-                sector_bars_by_etf=sector_bars_by_etf or None,  # type: ignore[arg-type]
+                vix_bars=vix_bars,
+                tnx_bars=tnx_bars,
+                sector_bars_by_etf=sector_bars_by_etf or None,
                 version=version,
             )
             status_tag = "[green]PROMOTED[/green]" if res.promoted else "[yellow]REJECTED[/yellow]"
