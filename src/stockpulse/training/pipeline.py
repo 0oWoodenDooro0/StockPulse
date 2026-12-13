@@ -24,6 +24,7 @@ from stockpulse.features import (
     SEQUENCE_FEATURES,
     TW_CHIP_FEATURES,
     US_MACRO_FEATURES,
+    US_SECTOR_FEATURES,
     FeatureSchema,
     FoldScaler,
     WalkForwardSplitter,
@@ -31,6 +32,7 @@ from stockpulse.features import (
     build_eod_features,
     build_forward_labels,
     build_sequence_tensors,
+    resolve_us_sector_etf,
 )
 from stockpulse.storage.backend import StorageBackend
 from stockpulse.training.artifacts import (
@@ -235,12 +237,14 @@ class EnsembleTrainer:
         margin_by_symbol: dict[str, pd.DataFrame] | None = None,
         vix_bars: pd.DataFrame | None = None,
         tnx_bars: pd.DataFrame | None = None,
+        sector_bars_by_etf: dict[str, pd.DataFrame] | None = None,
     ) -> tuple[pd.DataFrame, np.ndarray, list[str]]:
         base_cols = list(EOD_BASE_FEATURES)
         if market is Market.TW:
             base_cols.extend(TW_CHIP_FEATURES)
         if market is Market.US:
             base_cols.extend(US_MACRO_FEATURES)
+            base_cols.extend(US_SECTOR_FEATURES)
 
         target_1d_col, target_5d_col, ret_5d_col = self._target_columns()
 
@@ -254,6 +258,12 @@ class EnsembleTrainer:
 
             chips = chips_by_symbol.get(symbol) if chips_by_symbol else None
             margin = margin_by_symbol.get(symbol) if margin_by_symbol else None
+            sector_etf = resolve_us_sector_etf(symbol) if market is Market.US else None
+            sector_bars = (
+                sector_bars_by_etf.get(sector_etf)
+                if sector_bars_by_etf and sector_etf is not None
+                else None
+            )
             eod_df = build_eod_features(
                 bars=bars,
                 benchmark_bars=benchmark_bars,
@@ -262,6 +272,7 @@ class EnsembleTrainer:
                 market=market,
                 vix_bars=vix_bars,
                 tnx_bars=tnx_bars,
+                sector_bars=sector_bars,
             )
             labels_df = build_forward_labels(bars=bars, benchmark_bars=benchmark_bars)
             seq_dates, x_seq = build_sequence_tensors(
@@ -328,6 +339,7 @@ class EnsembleTrainer:
         margin_by_symbol: dict[str, pd.DataFrame] | None = None,
         vix_bars: pd.DataFrame | None = None,
         tnx_bars: pd.DataFrame | None = None,
+        sector_bars_by_etf: dict[str, pd.DataFrame] | None = None,
         version: str | None = None,
     ) -> TrainingResult:
         """Run walk-forward CV, fit final production models, save bundle & evaluate gate."""
@@ -340,6 +352,7 @@ class EnsembleTrainer:
             margin_by_symbol=margin_by_symbol,
             vix_bars=vix_bars,
             tnx_bars=tnx_bars,
+            sector_bars_by_etf=sector_bars_by_etf,
         )
 
         x_tab_all = np.nan_to_num(

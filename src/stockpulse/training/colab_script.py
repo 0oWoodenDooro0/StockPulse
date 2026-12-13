@@ -9,6 +9,7 @@ from pathlib import Path
 import pandas as pd
 
 from stockpulse.config import Market, normalize_symbol
+from stockpulse.features import resolve_us_sector_etf
 from stockpulse.market.providers import TWMarketProvider, USMarketProvider
 from stockpulse.storage.backend import LocalStorage
 from stockpulse.training.pipeline import EnsembleTrainer, TrainingConfig
@@ -35,7 +36,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=["alpha", "absolute"],
         help="Training target mode: benchmark-relative alpha or absolute up-move.",
     )
-    return parser.parse_args(argv)
+    parser.add_argument(
+        "--val-dates",
+        type=int,
+        default=20,
+        help="Number of trading dates per walk-forward validation fold (must be >= 5).",
+    )
+    args = parser.parse_args(argv)
+    if args.val_dates < 5:
+        parser.error("--val-dates must be >= 5")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -67,9 +77,10 @@ def main(argv: list[str] | None = None) -> int:
         benchmark_symbol, start_date, end_date, exchange=""
     )
 
-    # US macro regime bars (^VIX / ^TNX); fall back to None when unavailable/mocked
+    # US macro regime (^VIX / ^TNX) & sector ETF bars; fall back gracefully when unavailable
     vix_bars: pd.DataFrame | None = None
     tnx_bars: pd.DataFrame | None = None
+    sector_bars_by_etf: dict[str, pd.DataFrame] = {}
     if market is Market.US:
         try:
             vix_bars = provider.fetch_daily_history("^VIX", start_date, end_date)
@@ -81,6 +92,16 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             print(f"[warn] skipping ^TNX daily history: {exc}")
             tnx_bars = None
+        required_etfs = sorted(
+            {etf for sym in symbols if (etf := resolve_us_sector_etf(sym)) is not None}
+        )
+        for etf in required_etfs:
+            try:
+                etf_df = provider.fetch_daily_history(etf, start_date, end_date)
+                if not etf_df.empty:
+                    sector_bars_by_etf[etf] = etf_df
+            except Exception as exc:
+                print(f"[warn] skipping sector ETF {etf} daily history: {exc}")
 
     panel_by_symbol: dict[str, pd.DataFrame] = {}
     chips_by_symbol: dict[str, pd.DataFrame] = {}
@@ -111,7 +132,7 @@ def main(argv: list[str] | None = None) -> int:
 
     trainer = EnsembleTrainer(
         storage=LocalStorage(args.output_dir),
-        config=TrainingConfig(target_mode=args.target_mode),
+        config=TrainingConfig(target_mode=args.target_mode, val_dates=args.val_dates),
     )
     result = trainer.train_from_panel(
         market=market,
@@ -121,6 +142,7 @@ def main(argv: list[str] | None = None) -> int:
         margin_by_symbol=margin_by_symbol or None,
         vix_bars=vix_bars,
         tnx_bars=tnx_bars,
+        sector_bars_by_etf=sector_bars_by_etf or None,
         version=version,
     )
     summary = {

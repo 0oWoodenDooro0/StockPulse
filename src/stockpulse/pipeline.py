@@ -30,6 +30,7 @@ from stockpulse.features import (
     build_eod_features,
     build_intraday_confirmation,
     build_sequence_tensors,
+    resolve_us_sector_etf,
 )
 from stockpulse.inference import EnsemblePredictor, PredictionOutput
 from stockpulse.journal import (
@@ -337,9 +338,10 @@ def run_daily_advisory(
             mkt_wl.benchmark, hist_start, target_date
         )
 
-        # US macro regime bars (^VIX / ^TNX); fall back to None when unavailable
+        # US macro regime (^VIX / ^TNX) & sector ETF bars; fall back gracefully when unavailable
         vix_bars: pd.DataFrame | None = None
         tnx_bars: pd.DataFrame | None = None
+        sector_bars_by_etf: dict[str, pd.DataFrame] = {}
         if market is Market.US:
             try:
                 vix_bars = mkt_provider.fetch_daily_history("^VIX", hist_start, target_date)
@@ -349,6 +351,16 @@ def run_daily_advisory(
                 tnx_bars = mkt_provider.fetch_daily_history("^TNX", hist_start, target_date)
             except Exception as exc:
                 logger.warning("Failed fetching ^TNX daily history: %s", exc)
+            required_etfs = sorted(
+                {etf for sym in symbol_order if (etf := resolve_us_sector_etf(sym)) is not None}
+            )
+            for etf in required_etfs:
+                try:
+                    etf_df = mkt_provider.fetch_daily_history(etf, hist_start, target_date)
+                    if not etf_df.empty:
+                        sector_bars_by_etf[etf] = etf_df
+                except Exception as exc:
+                    logger.warning("Failed fetching US sector ETF %s daily history: %s", etf, exc)
 
         snapshots: dict[str, IntradaySnapshot] = {}
         bars_by_symbol: dict[str, pd.DataFrame] = {}
@@ -424,6 +436,10 @@ def run_daily_advisory(
         seq_by_symbol: dict[str, np.ndarray] = {}
         for sym in symbol_order:
             bars = bars_by_symbol[sym]
+            sector_etf = resolve_us_sector_etf(sym) if market is Market.US else None
+            sector_bars = (
+                sector_bars_by_etf.get(sector_etf) if sector_etf is not None else None
+            )
             eod = build_eod_features(
                 bars=bars,
                 benchmark_bars=benchmark_bars,
@@ -432,6 +448,7 @@ def run_daily_advisory(
                 market=market,
                 vix_bars=vix_bars,
                 tnx_bars=tnx_bars,
+                sector_bars=sector_bars,
             )
             eod["symbol"] = sym
             eod_frames.append(eod)

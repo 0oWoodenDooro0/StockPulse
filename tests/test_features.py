@@ -240,6 +240,75 @@ def test_build_eod_features_us_macro_anti_leakage_and_nan_fallback() -> None:
             assert feat_nan[col].isna().all()
 
 
+def test_build_eod_features_us_sector_relative_strength_anti_leakage_and_mapping() -> None:
+    from stockpulse.features import US_SECTOR_FEATURES, resolve_us_sector_etf
+    from stockpulse.training.universe import US_CORE_UNIVERSE
+
+    # Every core US ticker maps to a valid SPDR sector ETF; unmapped tickers return None
+    for sym in US_CORE_UNIVERSE:
+        assert resolve_us_sector_etf(sym) is not None
+    assert resolve_us_sector_etf("nvda") == "XLK"
+    assert resolve_us_sector_etf("GOOGL") == "XLC"
+    assert resolve_us_sector_etf("VOO") == "SPY"
+    assert resolve_us_sector_etf("UNMAPPED_TICKER") is None
+
+    bars = _make_bars(100, seed=31)
+    bench = _make_bars(100, seed=32, base_price=5000.0)
+    sector = _make_bars(100, seed=33, base_price=200.0)
+
+    feat = build_eod_features(bars, bench, market=Market.US, sector_bars=sector)
+    for col in US_SECTOR_FEATURES:
+        assert col in feat.columns
+
+    # Hand-computed strictly t-1 relative strength values
+    t_idx = 80
+    t_date = bars.loc[t_idx, "date"]
+    expected_sector_ret_5d = sector.loc[t_idx - 1, "close"] / sector.loc[t_idx - 6, "close"] - 1.0
+    expected_sector_ret_20d = (
+        sector.loc[t_idx - 1, "close"] / sector.loc[t_idx - 21, "close"] - 1.0
+    )
+    expected_bench_ret_5d = bench.loc[t_idx - 1, "close"] / bench.loc[t_idx - 6, "close"] - 1.0
+    expected_bench_ret_20d = bench.loc[t_idx - 1, "close"] / bench.loc[t_idx - 21, "close"] - 1.0
+    expected_stock_ret_5d = bars.loc[t_idx - 1, "close"] / bars.loc[t_idx - 6, "close"] - 1.0
+    expected_stock_ret_20d = bars.loc[t_idx - 1, "close"] / bars.loc[t_idx - 21, "close"] - 1.0
+
+    assert feat.loc[t_idx, "sector_ret_5d"] == pytest.approx(expected_sector_ret_5d)
+    assert feat.loc[t_idx, "sector_ret_20d"] == pytest.approx(expected_sector_ret_20d)
+    assert feat.loc[t_idx, "sector_rel_ret_5d"] == pytest.approx(
+        expected_sector_ret_5d - expected_bench_ret_5d
+    )
+    assert feat.loc[t_idx, "sector_rel_ret_20d"] == pytest.approx(
+        expected_sector_ret_20d - expected_bench_ret_20d
+    )
+    assert feat.loc[t_idx, "stock_vs_sector_ret_5d"] == pytest.approx(
+        expected_stock_ret_5d - expected_sector_ret_5d
+    )
+    assert feat.loc[t_idx, "stock_vs_sector_ret_20d"] == pytest.approx(
+        expected_stock_ret_20d - expected_sector_ret_20d
+    )
+
+    # Anti-leakage: mutate sector_bars at date t and > t -> bitwise identical at t
+    sector_mut = sector.copy()
+    sector_mut.loc[t_idx:, ["open", "high", "low", "close", "volume"]] = 9999.0
+    feat_mut = build_eod_features(bars, bench, market=Market.US, sector_bars=sector_mut)
+    np.testing.assert_array_equal(
+        feat.loc[feat["date"] == t_date, list(US_SECTOR_FEATURES)].to_numpy(),
+        feat_mut.loc[feat_mut["date"] == t_date, list(US_SECTOR_FEATURES)].to_numpy(),
+    )
+
+    # TW market never emits US sector columns even when sector_bars are supplied
+    feat_tw = build_eod_features(bars, bench, market=Market.TW, sector_bars=sector)
+    for col in US_SECTOR_FEATURES:
+        assert col not in feat_tw.columns
+
+    # Missing or empty sector_bars -> columns present, cleanly all-NaN
+    for sector_arg in (None, pd.DataFrame(columns=["date", "close"])):
+        feat_nan = build_eod_features(bars, bench, market=Market.US, sector_bars=sector_arg)
+        for col in US_SECTOR_FEATURES:
+            assert col in feat_nan.columns
+            assert feat_nan[col].isna().all()
+
+
 def test_cross_sectional_ranks_isolated_per_date() -> None:
     d1, d2 = date(2025, 1, 2), date(2025, 1, 3)
     panel = pd.DataFrame(

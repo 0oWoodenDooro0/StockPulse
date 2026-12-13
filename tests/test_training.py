@@ -653,3 +653,163 @@ def test_ensemble_trainer_evaluates_oos_metrics_out_of_fold(monkeypatch, tmp_pat
     # OOS metrics must match out-of-fold fold_metrics, NOT poisoned MetaBlender.predict
     fold_accs = [fm.accuracy_5d for fm in res.report.fold_metrics]
     assert np.isclose(res.report.oos_accuracy_5d, float(np.mean(fold_accs)), atol=1e-6)
+
+
+def test_ensemble_trainer_us_sector_etf_features_in_schema_and_excluded_from_tw(
+    tmp_path,
+) -> None:
+    import json as _json
+
+    from stockpulse.features import US_SECTOR_FEATURES
+
+    storage = LocalStorage(tmp_path)
+    raw_panel, benchmark_bars = _make_synthetic_panel(n_days=95, n_symbols=3, seed=17)
+    us_panel = {
+        "NVDA": raw_panel["SYM0"],
+        "GOOGL": raw_panel["SYM1"],
+        "JPM": raw_panel["SYM2"],
+    }
+    sector_panel, _ = _make_synthetic_panel(n_days=95, n_symbols=3, seed=29)
+    sector_bars_by_etf = {
+        "XLK": sector_panel["SYM0"],
+        "XLC": sector_panel["SYM1"],
+        "XLF": sector_panel["SYM2"],
+    }
+
+    cfg = TrainingConfig(
+        n_splits=2,
+        min_train_dates=40,
+        val_dates=12,
+        purge_gap=5,
+        seq_len=15,
+        lgbm_n_estimators=10,
+        catboost_iterations=10,
+        seq_epochs=2,
+        use_torch=False,
+    )
+    trainer = EnsembleTrainer(
+        storage=storage,
+        config=cfg,
+        thresholds=PromotionThresholds(
+            min_oos_ic_5d=-1.0, max_oos_brier_5d=1.0, min_oos_accuracy_5d=0.0
+        ),
+    )
+
+    us_res = trainer.train_from_panel(
+        market=Market.US,
+        panel_by_symbol=us_panel,
+        benchmark_bars=benchmark_bars,
+        sector_bars_by_etf=sector_bars_by_etf,
+        version="v_us_sector",
+    )
+    us_schema = _json.loads(
+        storage.read_bytes(f"{us_res.artifact_prefix}/feature_schema.json")
+    )
+    for col in US_SECTOR_FEATURES:
+        assert col in us_schema["eod_features"]
+
+    tw_res = trainer.train_from_panel(
+        market=Market.TW,
+        panel_by_symbol=raw_panel,
+        benchmark_bars=benchmark_bars,
+        version="v_tw_no_sector",
+    )
+    tw_schema = _json.loads(
+        storage.read_bytes(f"{tw_res.artifact_prefix}/feature_schema.json")
+    )
+    for col in US_SECTOR_FEATURES:
+        assert col not in tw_schema["eod_features"]
+
+
+def test_colab_runner_and_script_forward_val_dates_and_fetch_us_sector_etfs(
+    monkeypatch, tmp_path
+) -> None:
+    from types import SimpleNamespace
+
+    from stockpulse.training import colab_script
+
+    captured_wrapper: dict[str, str] = {}
+
+    def inspecting_runner(cmd: list[str]) -> None:
+        if len(cmd) > 1 and cmd[1] == "exec":
+            wrapper_idx = cmd.index("-f") + 1
+            captured_wrapper["text"] = Path(cmd[wrapper_idx]).read_text(encoding="utf-8")
+
+    runner = ColabTrainingRunner(command_runner=inspecting_runner, colab_binary="colab")
+    runner.run(
+        market=Market.US,
+        gpu="L4",
+        output_dir=tmp_path / "out",
+        version="v_val40",
+        val_dates=40,
+    )
+    assert "--val-dates" in captured_wrapper["text"]
+    assert "40" in captured_wrapper["text"]
+
+    ns_default = parse_colab_args(["--market", "us", "--output-dir", str(tmp_path)])
+    assert ns_default.val_dates == 20
+    ns_custom = parse_colab_args(
+        ["--market", "us", "--output-dir", str(tmp_path), "--val-dates", "40"]
+    )
+    assert ns_custom.val_dates == 40
+    with pytest.raises(SystemExit):
+        parse_colab_args(["--market", "us", "--output-dir", str(tmp_path), "--val-dates", "4"])
+
+    fetched_symbols: list[str] = []
+    captured_train_kwargs: dict[str, object] = {}
+
+    class DummyUSProvider:
+        def fetch_daily_history(self, symbol: str, *_args, **_kwargs):
+            from datetime import date as _date
+
+            import pandas as pd
+
+            fetched_symbols.append(symbol)
+            return pd.DataFrame(
+                {
+                    "date": [_date(2025, 1, 2)],
+                    "open": [100.0],
+                    "high": [101.0],
+                    "low": [99.0],
+                    "close": [100.5],
+                    "volume": [1000.0],
+                }
+            )
+
+    class CapturingTrainer:
+        def __init__(self, *, storage, config: TrainingConfig) -> None:
+            captured_train_kwargs["config"] = config
+
+        def train_from_panel(self, **kwargs):
+            captured_train_kwargs.update(kwargs)
+            return SimpleNamespace(
+                market=Market.US,
+                version="v1",
+                promoted=False,
+                report=SimpleNamespace(oos_ic_5d=0.0, oos_brier_5d=0.25, oos_accuracy_5d=0.5),
+                rejection_reasons=[],
+                artifact_prefix="artifacts/us/v1",
+            )
+
+    monkeypatch.setattr(colab_script, "USMarketProvider", DummyUSProvider)
+    monkeypatch.setattr(colab_script, "EnsembleTrainer", CapturingTrainer)
+
+    rc = colab_script.main(
+        [
+            "--market",
+            "us",
+            "--output-dir",
+            str(tmp_path),
+            "--symbols",
+            "NVDA,GOOGL",
+            "--val-dates",
+            "40",
+        ]
+    )
+    assert rc == 0
+    assert captured_train_kwargs["config"].val_dates == 40  # type: ignore[union-attr]
+    assert "XLK" in fetched_symbols
+    assert "XLC" in fetched_symbols
+    sector_map = captured_train_kwargs["sector_bars_by_etf"]
+    assert isinstance(sector_map, dict)
+    assert set(sector_map.keys()) == {"XLK", "XLC"}

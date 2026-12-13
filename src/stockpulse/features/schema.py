@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
-from stockpulse.config import Market
+from stockpulse.config import Market, normalize_symbol
 
 EOD_BASE_FEATURES: list[str] = [
     "ret_1d",
@@ -40,6 +40,71 @@ US_MACRO_FEATURES: tuple[str, ...] = (
     "tnx_close_lag1",
     "tnx_chg_5d",
 )
+
+US_SECTOR_FEATURES: tuple[str, ...] = (
+    "sector_ret_5d",
+    "sector_ret_20d",
+    "sector_rel_ret_5d",
+    "sector_rel_ret_20d",
+    "stock_vs_sector_ret_5d",
+    "stock_vs_sector_ret_20d",
+)
+
+US_SECTOR_ETF_MAP: dict[str, str] = {
+    # Technology (XLK)
+    "AAPL": "XLK",
+    "MSFT": "XLK",
+    "NVDA": "XLK",
+    "AVGO": "XLK",
+    "CRM": "XLK",
+    "AMD": "XLK",
+    "ORCL": "XLK",
+    "ADBE": "XLK",
+    "CSCO": "XLK",
+    "INTC": "XLK",
+    "QCOM": "XLK",
+    "TXN": "XLK",
+    "AMAT": "XLK",
+    "PLTR": "XLK",
+    "QQQ": "XLK",
+    # Communication Services (XLC)
+    "GOOGL": "XLC",
+    "GOOG": "XLC",
+    "META": "XLC",
+    "NFLX": "XLC",
+    # Consumer Discretionary (XLY)
+    "AMZN": "XLY",
+    "TSLA": "XLY",
+    "HD": "XLY",
+    # Financials (XLF)
+    "BRK-B": "XLF",
+    "JPM": "XLF",
+    "V": "XLF",
+    "MA": "XLF",
+    # Health Care (XLV)
+    "LLY": "XLV",
+    "UNH": "XLV",
+    "JNJ": "XLV",
+    "ABBV": "XLV",
+    "MRK": "XLV",
+    # Consumer Staples (XLP)
+    "COST": "XLP",
+    "PG": "XLP",
+    "PEP": "XLP",
+    "KO": "XLP",
+    # Energy (XLE)
+    "XOM": "XLE",
+    "CVX": "XLE",
+    # Broad S&P 500 ETFs (SPY)
+    "VOO": "SPY",
+    "SPY": "SPY",
+    "IVV": "SPY",
+}
+
+
+def resolve_us_sector_etf(symbol: str) -> str | None:
+    """Return the mapped SPDR sector ETF ticker for a US symbol, or ``None`` if unmapped."""
+    return US_SECTOR_ETF_MAP.get(normalize_symbol(symbol))
 
 INTRADAY_FEATURES: list[str] = [
     "gap_from_prev_close_pct",
