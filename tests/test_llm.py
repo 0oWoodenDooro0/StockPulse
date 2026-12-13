@@ -624,3 +624,34 @@ def test_synthesize_advisory_sanitizes_nan_in_intraday_confirmation() -> None:
     assert "NaN" not in json_str
     parsed = json.loads(json_str, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
     assert parsed["contexts"][0]["intraday_confirmation"]["relative_volume_1h_20d"] is None
+
+
+def test_stage1_normalizes_verbose_market_string_from_grounding() -> None:
+    payload = json.dumps(
+        {
+            "market": "TW (XTAI)",
+            "as_of_date": "2026-12-11",
+            "macro_headlines": ["TSMC monthly sales rose 15% YoY"],
+            "overall_sentiment": 1.0,
+            "symbol_digests": [
+                {
+                    "symbol": "2330",
+                    "sentiment_score": 1.2,
+                    "catalysts": ["Strong AI foundry demand"],
+                    "items": [],
+                }
+            ],
+        }
+    )
+    fake = _FakeGenAIClient([SimpleNamespace(text=payload)])
+    client = GeminiAdvisoryClient(
+        news_model="gemini-3.5-flash-lite",
+        synthesis_model="gemini-3.8-flash",
+        client=fake,
+        max_retries=1,
+        backoff_seconds=0.0,
+    )
+    summary = client.fetch_news_digest(Market.TW, date(2026, 12, 11), ["2330"])
+    assert summary.degraded is False
+    assert summary.market is Market.TW
+    assert summary.macro_headlines == ["TSMC monthly sales rose 15% YoY"]
