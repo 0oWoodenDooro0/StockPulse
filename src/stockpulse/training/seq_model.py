@@ -4,9 +4,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import onnx
 import onnxruntime as ort
-from onnx import TensorProto, helper, numpy_helper
 from sklearn.linear_model import LogisticRegression
 
 
@@ -39,6 +37,9 @@ def _export_temporal_pooling_onnx(
     output_path: Path,
     random_state: int,
 ) -> None:
+    import onnx
+    from onnx import TensorProto, helper, numpy_helper
+
     _, seq_len, n_features = x_seq.shape
     mean_pool = x_seq.mean(axis=1)
     last_step = x_seq[:, -1, :]
