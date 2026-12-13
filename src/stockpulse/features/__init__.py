@@ -10,8 +10,11 @@ from stockpulse.features.schema import (
     SEQUENCE_FEATURES,
     TW_CHIP_FEATURES,
     US_MACRO_FEATURES,
+    US_SECTOR_ETF_MAP,
+    US_SECTOR_FEATURES,
     FeatureSchema,
     IntradayConfirmation,
+    resolve_us_sector_etf,
 )
 from stockpulse.features.sequence import build_sequence_tensors
 from stockpulse.features.splitter import WalkForwardFold, WalkForwardSplitter
@@ -25,6 +28,8 @@ __all__ = [
     "SEQUENCE_FEATURES",
     "TW_CHIP_FEATURES",
     "US_MACRO_FEATURES",
+    "US_SECTOR_ETF_MAP",
+    "US_SECTOR_FEATURES",
     "WalkForwardFold",
     "WalkForwardSplitter",
     "add_cross_sectional_ranks",
@@ -32,4 +37,5 @@ __all__ = [
     "build_forward_labels",
     "build_intraday_confirmation",
     "build_sequence_tensors",
+    "resolve_us_sector_etf",
 ]

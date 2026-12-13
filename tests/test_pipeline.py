@@ -421,3 +421,94 @@ def test_run_daily_advisory_no_llm_mode_works_offline(tmp_path: Path) -> None:
     assert res.report is not None
     assert len(res.report.watchlist_recommendations) == 3
     assert len(res.discord_payloads) >= 1
+
+
+def test_run_daily_advisory_us_fetches_sector_etfs_for_train_serve_parity(
+    tmp_path: Path,
+) -> None:
+    trade_date = date(2026, 7, 8)
+    storage = LocalStorage(tmp_path)
+    symbols = ("NVDA", "GOOGL", "JPM")
+    save_watchlist(storage, WatchlistConfig.from_symbols(us=list(symbols)))
+    save_risk_config(storage, RiskConfig())
+
+    symbol_bars, benchmark_bars = _synthetic_history(
+        end_date=trade_date - timedelta(days=1), symbols=symbols, seed=41
+    )
+    sector_bars, _ = _synthetic_history(
+        end_date=trade_date - timedelta(days=1), symbols=("XLK", "XLC", "XLF"), seed=53
+    )
+
+    trainer = EnsembleTrainer(
+        storage=storage,
+        config=TrainingConfig(
+            n_splits=2,
+            min_train_dates=30,
+            val_dates=10,
+            purge_gap=5,
+            seq_len=10,
+            lgbm_n_estimators=12,
+            catboost_iterations=12,
+            seq_epochs=2,
+            use_torch=False,
+            random_state=7,
+        ),
+        thresholds=PromotionThresholds(
+            min_oos_ic_5d=-1.0, max_oos_brier_5d=1.0, min_oos_accuracy_5d=0.0
+        ),
+    )
+    train_res = trainer.train_from_panel(
+        market=Market.US,
+        panel_by_symbol=symbol_bars,
+        benchmark_bars=benchmark_bars,
+        sector_bars_by_etf=sector_bars,
+        version="v_us_sector_serve",
+    )
+    assert train_res.promoted is True
+
+    tz = ZoneInfo("America/New_York")
+    as_of = datetime(trade_date.year, trade_date.month, trade_date.day, 10, 30, tzinfo=tz)
+    snapshots: dict[str, IntradaySnapshot] = {}
+    for sym, bars in symbol_bars.items():
+        prev_close = Decimal(str(round(float(bars.iloc[-1]["close"]), 2)))
+        open_p = prev_close * Decimal("1.01")
+        price_1h = prev_close * Decimal("1.02")
+        snapshots[sym] = IntradaySnapshot(
+            market=Market.US,
+            symbol=sym,
+            as_of=as_of,
+            prev_close=prev_close,
+            open_price=open_p,
+            price_1h=price_1h,
+            high_1h=price_1h * Decimal("1.005"),
+            low_1h=open_p * Decimal("0.995"),
+            volume_1h=1_000_000,
+            gap_from_prev_close_pct=(open_p - prev_close) / prev_close,
+            change_from_open_pct=(price_1h - open_p) / open_p,
+            source="yfinance",
+        )
+
+    all_bars = {**symbol_bars, **sector_bars}
+    fetched_symbols: list[str] = []
+
+    class _TrackingProvider(_FakeProvider):
+        def fetch_daily_history(
+            self, symbol: str, start: date, end: date, exchange: str = ""
+        ) -> pd.DataFrame:
+            fetched_symbols.append(symbol)
+            return super().fetch_daily_history(symbol, start, end, exchange=exchange)
+
+    provider = _TrackingProvider(all_bars, benchmark_bars, snapshots)
+    res = run_daily_advisory(
+        market=Market.US,
+        settings=AppSettings(workspace_root=tmp_path, _env_file=None),
+        storage=storage,
+        provider=provider,
+        calendar=TradingCalendar(),
+        trade_date=trade_date,
+        dry_run=True,
+        use_llm=False,
+    )
+    assert res.skipped is False
+    assert {"XLK", "XLC", "XLF"}.issubset(set(fetched_symbols))
+    assert len(res.contexts) == 3

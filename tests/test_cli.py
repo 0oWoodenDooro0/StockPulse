@@ -194,3 +194,19 @@ def test_cli_train_colab_non_dry_run_promotes_and_updates_active_version(
     assert active.version == "v_colab_test"
     assert active.metrics["oos_ic_5d"] == 0.08
 
+    # Verify --val-dates forwards to ColabTrainingRunner and rejects values < 5
+    res_val40 = runner.invoke(
+        app,
+        ["train", "--market", "us", "--gpu", "L4", "--val-dates", "40", "--dry-run"],
+        env=env,
+    )
+    assert res_val40.exit_code == 0, res_val40.output
+    assert captured_kwargs["val_dates"] == 40
+
+    res_bad = runner.invoke(
+        app,
+        ["train", "--market", "us", "--val-dates", "3", "--dry-run"],
+        env=env,
+    )
+    assert res_bad.exit_code != 0
+

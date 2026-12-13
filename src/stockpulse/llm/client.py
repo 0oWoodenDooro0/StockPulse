@@ -149,7 +149,10 @@ class GeminiAdvisoryClient:
                 "You are a disciplined short-swing equity advisor. Synthesize quantitative "
                 "model predictions, SHAP attributions, deterministic risk assessments, and "
                 "news digests into the AdvisoryReport JSON schema. Never recommend ADD when "
-                "forbid_add is true."
+                "forbid_add is true. Write all narrative text fields (market_overview, "
+                "risk_warnings, rationale, key_levels, trigger_condition, divergence_note) "
+                "strictly in Traditional Chinese (繁體中文, Taiwan financial terminology), "
+                "while keeping JSON keys, enum action values, and ticker symbols unchanged."
             ),
         )
 
@@ -241,7 +244,8 @@ class GeminiAdvisoryClient:
             "contexts": [ctx.model_dump(mode="json") for ctx in contexts],
         }
         return (
-            "Generate a structured short-swing (1-5 trading days) AdvisoryReport from the "
+            "Generate a structured short-swing (1-5 trading days) AdvisoryReport in "
+            "Traditional Chinese (繁體中文) for all narrative fields from the "
             "following quantitative predictions, risk assessments, and news summary:\n\n"
             + json.dumps(_sanitize_json_value(payload), ensure_ascii=False, allow_nan=False)
         )

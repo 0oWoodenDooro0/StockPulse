@@ -655,3 +655,32 @@ def test_stage1_normalizes_verbose_market_string_from_grounding() -> None:
     assert summary.degraded is False
     assert summary.market is Market.TW
     assert summary.macro_headlines == ["TSMC monthly sales rose 15% YoY"]
+
+
+def test_stage2_prompt_and_system_instruction_require_traditional_chinese() -> None:
+    raw_report = AdvisoryReport(
+        market=Market.TW,
+        trade_date=date(2026, 12, 11),
+        model_version="tw-v1",
+        market_overview="台股受科技股拉回影響開低走低。",
+    )
+    fake = _FakeGenAIClient([SimpleNamespace(text=raw_report.model_dump_json())])
+    client = GeminiAdvisoryClient(
+        news_model="gemini-3.5-flash-lite",
+        synthesis_model="gemini-3.8-flash",
+        client=fake,
+    )
+    client.synthesize_advisory(
+        market=Market.TW,
+        trade_date=date(2026, 12, 11),
+        model_version="tw-v1",
+        contexts=[],
+        news_summary=MarketNewsSummary(market=Market.TW, as_of_date=date(2026, 12, 11)),
+    )
+
+    call = fake.models.calls[0]
+    sys_inst = call["config"].system_instruction
+    prompt = call["contents"]
+    assert "Traditional Chinese" in sys_inst
+    assert "繁體中文" in sys_inst
+    assert "Traditional Chinese" in prompt or "繁體中文" in prompt

@@ -104,11 +104,14 @@ class ColabTrainingRunner:
         local_script: Path | None = None,
         dry_run: bool = False,
         target_mode: str = "alpha",
+        val_dates: int = 20,
     ) -> ColabRunResult:
         gpu_norm = gpu.strip().upper()
         if gpu_norm not in SUPPORTED_COLAB_GPUS:
             allowed = ", ".join(sorted(SUPPORTED_COLAB_GPUS))
             raise ValueError(f"Unsupported GPU {gpu!r}. Supported GPUs: {allowed}")
+        if val_dates < 5:
+            raise ValueError(f"val_dates must be >= 5, got {val_dates}")
 
         if not dry_run:
             self._ensure_binary_available()
@@ -136,6 +139,8 @@ class ColabTrainingRunner:
                 str(lookback_days),
                 "--target-mode",
                 target_mode,
+                "--val-dates",
+                str(val_dates),
             ]
             if symbols:
                 script_args.extend(["--symbols", ",".join(symbols)])

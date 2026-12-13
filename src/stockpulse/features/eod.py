@@ -6,7 +6,12 @@ import numpy as np
 import pandas as pd
 
 from stockpulse.config import Market
-from stockpulse.features.schema import EOD_BASE_FEATURES, TW_CHIP_FEATURES, US_MACRO_FEATURES
+from stockpulse.features.schema import (
+    EOD_BASE_FEATURES,
+    TW_CHIP_FEATURES,
+    US_MACRO_FEATURES,
+    US_SECTOR_FEATURES,
+)
 
 
 def _normalize_date_df(df: pd.DataFrame) -> pd.DataFrame:
@@ -44,12 +49,13 @@ def build_eod_features(
     market: Market = Market.US,
     vix_bars: pd.DataFrame | None = None,
     tnx_bars: pd.DataFrame | None = None,
+    sector_bars: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """Build anti-leakage daily features using strictly ``<= t-1`` EOD data plus ``open_t``.
 
     Never accesses ``close_t``, ``high_t``, ``low_t``, ``volume_t``, or any date ``> t``.
-    For ``Market.US``, always emits the four ``US_MACRO_FEATURES`` columns derived
-    exclusively from strictly ``t-1`` (forward-filled) ``^VIX`` / ``^TNX`` closes.
+    For ``Market.US``, always emits ``US_MACRO_FEATURES`` (strictly ``t-1`` ``^VIX`` / ``^TNX``)
+    and ``US_SECTOR_FEATURES`` (strictly ``t-1`` sector ETF relative strength).
     """
     if bars.empty:
         cols = [
@@ -57,6 +63,7 @@ def build_eod_features(
             *EOD_BASE_FEATURES,
             *(TW_CHIP_FEATURES if market is Market.TW else []),
             *(US_MACRO_FEATURES if market is Market.US else []),
+            *(US_SECTOR_FEATURES if market is Market.US else []),
         ]
         return pd.DataFrame(columns=cols)
 
@@ -117,6 +124,7 @@ def build_eod_features(
     # Benchmark features (strictly t-1)
     merged_bench = df[["date"]].merge(bench[["date", "close"]], on="date", how="left")
     bench_prev_close = merged_bench["close"].astype(float).ffill().shift(1)
+    bench_ret_20d = bench_prev_close.pct_change(20)
     out["bench_ret_1d"] = bench_prev_close.pct_change(1)
     out["bench_ret_5d"] = bench_prev_close.pct_change(5)
     out["excess_ret_5d"] = out["ret_5d"] - out["bench_ret_5d"]
@@ -186,6 +194,25 @@ def build_eod_features(
                 out["vix_ret_5d"] = _safe_div(lag1, lag1.shift(5)) - 1.0
             else:
                 out["tnx_chg_5d"] = lag1 - lag1.shift(5)
+
+        # US sector ETF relative-strength features: strictly t-1 closes.
+        if sector_bars is not None and not sector_bars.empty:
+            sector_norm = _normalize_date_df(sector_bars)
+            merged_sector = df[["date"]].merge(
+                sector_norm[["date", "close"]], on="date", how="left"
+            )
+            sector_lag1 = merged_sector["close"].astype(float).ffill().shift(1)
+            sector_ret_5d = _safe_div(sector_lag1, sector_lag1.shift(5)) - 1.0
+            sector_ret_20d = _safe_div(sector_lag1, sector_lag1.shift(20)) - 1.0
+            out["sector_ret_5d"] = sector_ret_5d
+            out["sector_ret_20d"] = sector_ret_20d
+            out["sector_rel_ret_5d"] = sector_ret_5d - out["bench_ret_5d"]
+            out["sector_rel_ret_20d"] = sector_ret_20d - bench_ret_20d
+            out["stock_vs_sector_ret_5d"] = out["ret_5d"] - sector_ret_5d
+            out["stock_vs_sector_ret_20d"] = out["ret_20d"] - sector_ret_20d
+        else:
+            for col in US_SECTOR_FEATURES:
+                out[col] = np.nan
 
     return out
 
