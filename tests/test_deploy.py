@@ -164,3 +164,30 @@ def test_systemd_services_and_timers_valid() -> None:
         assert tmr.get("Install", "WantedBy") == "timers.target"
 
 
+def test_cli_and_inference_import_without_training_only_deps() -> None:
+    """Inference-only Docker runtime (--extra inference --extra gcs) lacks onnx & torch."""
+    import sys
+
+    code = (
+        "import sys\n"
+        "class _Block:\n"
+        "    def find_spec(self, name, path, target=None):\n"
+        "        root = name.split('.')[0]\n"
+        "        if root in ('onnx', 'torch', 'google_colab_cli'):\n"
+        "            raise ModuleNotFoundError(f'Blocked: {name}', name=name)\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, _Block())\n"
+        "import stockpulse.cli\n"
+        "import stockpulse.inference\n"
+        "print('OK')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Inference-only import failed:\n{proc.stderr}"
+    assert "OK" in proc.stdout
+
+
