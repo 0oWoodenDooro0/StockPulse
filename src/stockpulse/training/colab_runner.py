@@ -103,6 +103,7 @@ class ColabTrainingRunner:
         env: dict[str, str] | None = None,
         local_script: Path | None = None,
         dry_run: bool = False,
+        target_mode: str = "alpha",
     ) -> ColabRunResult:
         gpu_norm = gpu.strip().upper()
         if gpu_norm not in SUPPORTED_COLAB_GPUS:
@@ -133,6 +134,8 @@ class ColabTrainingRunner:
                 run_version,
                 "--lookback-days",
                 str(lookback_days),
+                "--target-mode",
+                target_mode,
             ]
             if symbols:
                 script_args.extend(["--symbols", ",".join(symbols)])

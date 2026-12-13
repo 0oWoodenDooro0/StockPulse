@@ -29,6 +29,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional comma-separated symbol list overriding the core universe.",
     )
     parser.add_argument("--finmind-token", default=None)
+    parser.add_argument(
+        "--target-mode",
+        default="alpha",
+        choices=["alpha", "absolute"],
+        help="Training target mode: benchmark-relative alpha or absolute up-move.",
+    )
     return parser.parse_args(argv)
 
 
@@ -61,6 +67,21 @@ def main(argv: list[str] | None = None) -> int:
         benchmark_symbol, start_date, end_date, exchange=""
     )
 
+    # US macro regime bars (^VIX / ^TNX); fall back to None when unavailable/mocked
+    vix_bars: pd.DataFrame | None = None
+    tnx_bars: pd.DataFrame | None = None
+    if market is Market.US:
+        try:
+            vix_bars = provider.fetch_daily_history("^VIX", start_date, end_date)
+        except Exception as exc:
+            print(f"[warn] skipping ^VIX daily history: {exc}")
+            vix_bars = None
+        try:
+            tnx_bars = provider.fetch_daily_history("^TNX", start_date, end_date)
+        except Exception as exc:
+            print(f"[warn] skipping ^TNX daily history: {exc}")
+            tnx_bars = None
+
     panel_by_symbol: dict[str, pd.DataFrame] = {}
     chips_by_symbol: dict[str, pd.DataFrame] = {}
     margin_by_symbol: dict[str, pd.DataFrame] = {}
@@ -88,13 +109,18 @@ def main(argv: list[str] | None = None) -> int:
             except Exception as exc:
                 print(f"[warn] skipping {sym} margin: {exc}")
 
-    trainer = EnsembleTrainer(storage=LocalStorage(args.output_dir), config=TrainingConfig())
+    trainer = EnsembleTrainer(
+        storage=LocalStorage(args.output_dir),
+        config=TrainingConfig(target_mode=args.target_mode),
+    )
     result = trainer.train_from_panel(
         market=market,
         panel_by_symbol=panel_by_symbol,
         benchmark_bars=benchmark_bars,
         chips_by_symbol=chips_by_symbol or None,
         margin_by_symbol=margin_by_symbol or None,
+        vix_bars=vix_bars,
+        tnx_bars=tnx_bars,
         version=version,
     )
     summary = {

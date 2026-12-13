@@ -23,6 +23,7 @@ from stockpulse.features import (
     EOD_BASE_FEATURES,
     SEQUENCE_FEATURES,
     TW_CHIP_FEATURES,
+    US_MACRO_FEATURES,
     FeatureSchema,
     FoldScaler,
     WalkForwardSplitter,
@@ -53,8 +54,15 @@ class TrainingConfig(BaseModel):
     scaler_type: Literal["robust", "standard"] = "robust"
     lgbm_n_estimators: int = Field(default=120, ge=1)
     lgbm_learning_rate: float = Field(default=0.05, gt=0.0)
+    lgbm_max_depth: int = Field(default=4, ge=1)
+    lgbm_num_leaves: int = Field(default=15, ge=2)
+    lgbm_min_child_samples: int = Field(default=40, ge=5)
+    lgbm_colsample_bytree: float = Field(default=0.7, gt=0.0, le=1.0)
+    lgbm_subsample: float = Field(default=0.8, gt=0.0, le=1.0)
+    lgbm_reg_lambda: float = Field(default=5.0, ge=0.0)
     catboost_iterations: int = Field(default=120, ge=1)
     catboost_depth: int = Field(default=4, ge=1, le=10)
+    catboost_l2_leaf_reg: float = Field(default=10.0, ge=0.0)
     seq_epochs: int = Field(default=10, ge=1)
     target_mode: Literal["alpha", "absolute"] = "alpha"
     random_state: int = 42
@@ -160,13 +168,24 @@ def _fit_lgbm(
     y: np.ndarray,
     cfg: TrainingConfig,
 ) -> LGBMClassifier:
-    model = LGBMClassifier(
-        n_estimators=cfg.lgbm_n_estimators,
-        learning_rate=cfg.lgbm_learning_rate,
-        random_state=cfg.random_state,
-        verbosity=-1,
-        n_jobs=1,
-    )
+    # Clamp min_child_samples for tiny synthetic panels so splits remain feasible
+    min_child_samples = min(cfg.lgbm_min_child_samples, max(5, len(x) // 5))
+    params: dict[str, Any] = {
+        "n_estimators": cfg.lgbm_n_estimators,
+        "learning_rate": cfg.lgbm_learning_rate,
+        "max_depth": cfg.lgbm_max_depth,
+        "num_leaves": cfg.lgbm_num_leaves,
+        "min_child_samples": min_child_samples,
+        "colsample_bytree": cfg.lgbm_colsample_bytree,
+        "subsample": cfg.lgbm_subsample,
+        "reg_lambda": cfg.lgbm_reg_lambda,
+        "random_state": cfg.random_state,
+        "verbosity": -1,
+        "n_jobs": 1,
+    }
+    if cfg.lgbm_subsample < 1.0:
+        params["subsample_freq"] = 1
+    model = LGBMClassifier(**params)
     model.fit(x, (y > 0.5).astype(np.int64))
     return model
 
@@ -179,6 +198,7 @@ def _fit_catboost(
     model = CatBoostClassifier(
         iterations=cfg.catboost_iterations,
         depth=cfg.catboost_depth,
+        l2_leaf_reg=cfg.catboost_l2_leaf_reg,
         random_seed=cfg.random_state,
         verbose=0,
         allow_writing_files=False,
@@ -213,10 +233,14 @@ class EnsembleTrainer:
         benchmark_bars: pd.DataFrame,
         chips_by_symbol: dict[str, pd.DataFrame] | None = None,
         margin_by_symbol: dict[str, pd.DataFrame] | None = None,
+        vix_bars: pd.DataFrame | None = None,
+        tnx_bars: pd.DataFrame | None = None,
     ) -> tuple[pd.DataFrame, np.ndarray, list[str]]:
         base_cols = list(EOD_BASE_FEATURES)
         if market is Market.TW:
             base_cols.extend(TW_CHIP_FEATURES)
+        if market is Market.US:
+            base_cols.extend(US_MACRO_FEATURES)
 
         target_1d_col, target_5d_col, ret_5d_col = self._target_columns()
 
@@ -236,6 +260,8 @@ class EnsembleTrainer:
                 chips=chips,
                 margin=margin,
                 market=market,
+                vix_bars=vix_bars,
+                tnx_bars=tnx_bars,
             )
             labels_df = build_forward_labels(bars=bars, benchmark_bars=benchmark_bars)
             seq_dates, x_seq = build_sequence_tensors(
@@ -300,6 +326,8 @@ class EnsembleTrainer:
         benchmark_bars: pd.DataFrame,
         chips_by_symbol: dict[str, pd.DataFrame] | None = None,
         margin_by_symbol: dict[str, pd.DataFrame] | None = None,
+        vix_bars: pd.DataFrame | None = None,
+        tnx_bars: pd.DataFrame | None = None,
         version: str | None = None,
     ) -> TrainingResult:
         """Run walk-forward CV, fit final production models, save bundle & evaluate gate."""
@@ -310,6 +338,8 @@ class EnsembleTrainer:
             benchmark_bars=benchmark_bars,
             chips_by_symbol=chips_by_symbol,
             margin_by_symbol=margin_by_symbol,
+            vix_bars=vix_bars,
+            tnx_bars=tnx_bars,
         )
 
         x_tab_all = np.nan_to_num(

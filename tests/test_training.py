@@ -370,6 +370,166 @@ def test_colab_runner_guaranteed_stop_on_exec_failure(tmp_path) -> None:
     assert "FINMIND_TOKEN=tok123" in exec_cmd
 
 
+def test_training_config_regularization_defaults_and_validation() -> None:
+    from pydantic import ValidationError
+
+    cfg = TrainingConfig()
+    assert cfg.lgbm_max_depth == 4
+    assert cfg.lgbm_num_leaves == 15
+    assert cfg.lgbm_min_child_samples == 40
+    assert cfg.lgbm_colsample_bytree == 0.7
+    assert cfg.lgbm_subsample == 0.8
+    assert cfg.lgbm_reg_lambda == 5.0
+    assert cfg.catboost_l2_leaf_reg == 10.0
+
+    with pytest.raises(ValidationError):
+        TrainingConfig(lgbm_max_depth=0)
+    with pytest.raises(ValidationError):
+        TrainingConfig(lgbm_num_leaves=1)
+    with pytest.raises(ValidationError):
+        TrainingConfig(lgbm_min_child_samples=1)
+    with pytest.raises(ValidationError):
+        TrainingConfig(lgbm_colsample_bytree=0.0)
+    with pytest.raises(ValidationError):
+        TrainingConfig(lgbm_subsample=1.5)
+    with pytest.raises(ValidationError):
+        TrainingConfig(lgbm_reg_lambda=-1.0)
+    with pytest.raises(ValidationError):
+        TrainingConfig(catboost_l2_leaf_reg=-0.5)
+
+
+def test_ensemble_trainer_us_macro_features_and_regularization(tmp_path) -> None:
+    import json as _json
+
+    import pandas as pd
+    from catboost import CatBoostClassifier
+
+    from stockpulse.features import US_MACRO_FEATURES
+
+    storage = LocalStorage(tmp_path)
+    panel, benchmark_bars = _make_synthetic_panel(n_days=95, n_symbols=3, seed=9)
+
+    macro_dates = benchmark_bars["date"]
+    rng = np.random.default_rng(5)
+    vix_close = 18.0 * np.cumprod(1.0 + rng.normal(0.0, 0.02, size=len(macro_dates)))
+    tnx_close = 4.2 + np.cumsum(rng.normal(0.0, 0.03, size=len(macro_dates)))
+    vix_bars = pd.DataFrame(
+        {
+            "date": macro_dates,
+            "open": vix_close,
+            "high": vix_close * 1.05,
+            "low": vix_close * 0.95,
+            "close": vix_close,
+            "volume": np.zeros(len(macro_dates)),
+        }
+    )
+    tnx_bars = pd.DataFrame(
+        {
+            "date": macro_dates,
+            "open": tnx_close,
+            "high": tnx_close * 1.01,
+            "low": tnx_close * 0.99,
+            "close": tnx_close,
+            "volume": np.zeros(len(macro_dates)),
+        }
+    )
+
+    cfg = TrainingConfig(
+        n_splits=2,
+        min_train_dates=40,
+        val_dates=12,
+        purge_gap=5,
+        seq_len=15,
+        lgbm_n_estimators=10,
+        catboost_iterations=10,
+        seq_epochs=2,
+        use_torch=False,
+        lgbm_max_depth=3,
+        lgbm_num_leaves=7,
+        lgbm_min_child_samples=8,
+        lgbm_colsample_bytree=0.6,
+        lgbm_subsample=0.9,
+        lgbm_reg_lambda=6.5,
+        catboost_l2_leaf_reg=12.0,
+    )
+    trainer = EnsembleTrainer(
+        storage=storage,
+        config=cfg,
+        thresholds=PromotionThresholds(
+            min_oos_ic_5d=-1.0,
+            max_oos_brier_5d=1.0,
+            min_oos_accuracy_5d=0.0,
+        ),
+    )
+    res = trainer.train_from_panel(
+        market=Market.US,
+        panel_by_symbol=panel,
+        benchmark_bars=benchmark_bars,
+        vix_bars=vix_bars,
+        tnx_bars=tnx_bars,
+        version="v_macro_reg",
+    )
+
+    schema_raw = _json.loads(
+        storage.read_bytes(f"{res.artifact_prefix}/feature_schema.json")
+    )
+    for col in US_MACRO_FEATURES:
+        assert col in schema_raw["eod_features"]
+
+    # LightGBM text artifacts record the configured regularization parameters
+    lgbm_txt = storage.read_bytes(f"{res.artifact_prefix}/lgbm_1d.txt").decode("utf-8")
+    assert "[max_depth: 3]" in lgbm_txt
+    assert "[num_leaves: 7]" in lgbm_txt
+    assert "[min_data_in_leaf: 8]" in lgbm_txt
+    assert "[bagging_fraction: 0.9]" in lgbm_txt
+    assert "[bagging_freq: 1]" in lgbm_txt
+    assert "[feature_fraction: 0.6]" in lgbm_txt
+    assert "[lambda_l2: 6.5]" in lgbm_txt
+
+    # CatBoost artifact retains l2_leaf_reg across save/load
+    cat = CatBoostClassifier()
+    cat.load_model(str(tmp_path / res.artifact_prefix / "catboost_1d.cbm"))
+    assert float(cat.get_params()["l2_leaf_reg"]) == pytest.approx(12.0)
+
+
+def test_colab_runner_forwards_target_mode(tmp_path) -> None:
+    captured: dict[str, object] = {}
+
+    def inspecting_runner(cmd: list[str]) -> None:
+        if len(cmd) > 1 and cmd[1] == "exec":
+            wrapper_idx = cmd.index("-f") + 1
+            captured["wrapper_text"] = Path(cmd[wrapper_idx]).read_text(encoding="utf-8")
+
+    runner = ColabTrainingRunner(command_runner=inspecting_runner, colab_binary="colab")
+    runner.run(
+        market=Market.US,
+        gpu="L4",
+        output_dir=tmp_path / "out",
+        version="v_tm",
+        target_mode="absolute",
+    )
+    wrapper_text = str(captured["wrapper_text"])
+    assert "--target-mode" in wrapper_text
+    assert "absolute" in wrapper_text
+
+
+def test_colab_script_target_mode_parsing(tmp_path) -> None:
+    ns = parse_colab_args(["--market", "us", "--output-dir", str(tmp_path)])
+    assert ns.target_mode == "alpha"
+
+    ns_abs = parse_colab_args(
+        [
+            "--market",
+            "us",
+            "--output-dir",
+            str(tmp_path),
+            "--target-mode",
+            "absolute",
+        ]
+    )
+    assert ns_abs.target_mode == "absolute"
+
+
 def test_colab_script_argument_parsing(tmp_path) -> None:
     ns = parse_colab_args(
         [
