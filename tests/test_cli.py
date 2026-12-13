@@ -81,13 +81,17 @@ def test_cli_train_dry_run_and_report_and_run_holiday(tmp_path: Path) -> None:
     env = {"STOCKPULSE_WORKSPACE_ROOT": str(tmp_path)}
     runner.invoke(app, ["init"], env=env)
 
-    # stockcli train --dry-run plans colab commands cleanly
+    # stockcli train --dry-run plans colab commands cleanly and redacts secrets
     res_train = runner.invoke(
-        app, ["train", "--market", "tw", "--gpu", "L4", "--dry-run"], env=env
+        app,
+        ["train", "--market", "tw", "--gpu", "L4", "--dry-run"],
+        env={**env, "STOCKPULSE_FINMIND_TOKEN": "super-secret-token-value"},
     )
     assert res_train.exit_code == 0
     assert "colab new" in res_train.stdout
     assert "colab stop" in res_train.stdout
+    assert "FINMIND_TOKEN=***" in res_train.stdout
+    assert "super-secret-token-value" not in res_train.stdout
 
     # Invalid GPU rejected
     res_bad_gpu = runner.invoke(

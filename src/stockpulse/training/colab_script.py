@@ -66,13 +66,27 @@ def main(argv: list[str] | None = None) -> int:
     margin_by_symbol: dict[str, pd.DataFrame] = {}
 
     for sym in symbols:
-        bars = provider.fetch_daily_history(sym, start_date, end_date)
+        try:
+            bars = provider.fetch_daily_history(sym, start_date, end_date)
+        except Exception as exc:
+            print(f"[warn] skipping {sym} daily history: {exc}")
+            continue
         if bars.empty:
             continue
         panel_by_symbol[sym] = bars
         if isinstance(provider, TWMarketProvider) and finmind_token:
-            chips_by_symbol[sym] = provider.fetch_institutional_chips(sym, start_date, end_date)
-            margin_by_symbol[sym] = provider.fetch_margin_balance(sym, start_date, end_date)
+            try:
+                chips_by_symbol[sym] = provider.fetch_institutional_chips(
+                    sym, start_date, end_date
+                )
+            except Exception as exc:
+                print(f"[warn] skipping {sym} chips: {exc}")
+            try:
+                margin_by_symbol[sym] = provider.fetch_margin_balance(
+                    sym, start_date, end_date
+                )
+            except Exception as exc:
+                print(f"[warn] skipping {sym} margin: {exc}")
 
     trainer = EnsembleTrainer(storage=LocalStorage(args.output_dir), config=TrainingConfig())
     result = trainer.train_from_panel(

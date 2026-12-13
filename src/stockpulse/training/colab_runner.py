@@ -71,7 +71,13 @@ class ColabTrainingRunner:
         self.colab_binary = colab_binary
 
     def _default_run(self, cmd: list[str]) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(cmd, check=True, text=True, capture_output=True)
+        proc = subprocess.run(cmd, check=False, text=True, capture_output=True)
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()
+            raise RuntimeError(
+                f"Colab command failed (exit={proc.returncode}): {' '.join(cmd[:4])}\n{detail}"
+            )
+        return proc
 
     def _exec(self, cmd: list[str]) -> Any:
         runner = self._command_runner or self._default_run
@@ -117,8 +123,7 @@ class ColabTrainingRunner:
         with tempfile.TemporaryDirectory() as tmp_dir:
             src_zip_path = _package_stockpulse_source(Path(tmp_dir) / "stockpulse_src.zip")
             wrapper_path = Path(tmp_dir) / "run_colab_train.py"
-            cmd_args = [
-                "python",
+            script_args = [
                 "/content/colab_train.py",
                 "--market",
                 market.value.lower(),
@@ -130,7 +135,7 @@ class ColabTrainingRunner:
                 str(lookback_days),
             ]
             if symbols:
-                cmd_args.extend(["--symbols", ",".join(symbols)])
+                script_args.extend(["--symbols", ",".join(symbols)])
             wrapper_path.write_text(
                 "import os, subprocess, sys, zipfile\n"
                 "with zipfile.ZipFile('/content/stockpulse_src.zip', 'r') as zf:\n"
@@ -140,7 +145,8 @@ class ColabTrainingRunner:
                 "env = os.environ.copy()\n"
                 "prev_pp = env.get('PYTHONPATH', '')\n"
                 "env['PYTHONPATH'] = f'/content/src:{prev_pp}' if prev_pp else '/content/src'\n"
-                f"raise SystemExit(subprocess.call({cmd_args!r}, env=env))\n",
+                f"cmd = [sys.executable, *{script_args!r}]\n"
+                "raise SystemExit(subprocess.call(cmd, env=env))\n",
                 encoding="utf-8",
             )
 
