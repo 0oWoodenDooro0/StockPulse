@@ -455,6 +455,14 @@ def train_models(
         min=5,
         help="Trading dates per walk-forward validation fold (>= 5).",
     ),
+    colab_auth: str | None = typer.Option(
+        None,
+        "--colab-auth",
+        help=(
+            "Colab auth strategy: 'oauth2' (OS keyring) or 'adc' (headless ADC). "
+            "Defaults to STOCKPULSE_COLAB_AUTH."
+        ),
+    ),
 ) -> None:
     """Train versioned TW/US ensemble models via google-colab-cli GPU or local CPU."""
     if target_mode not in ("alpha", "absolute"):
@@ -463,6 +471,9 @@ def train_models(
     markets = [Market.TW, Market.US] if cleaned == "ALL" else [_parse_market(cleaned)]
 
     cfg = _settings()
+    resolved_colab_auth = (colab_auth or cfg.colab_auth).strip().lower()
+    if resolved_colab_auth not in ("oauth2", "adc"):
+        raise typer.BadParameter("--colab-auth must be 'oauth2' or 'adc'")
     storage = cfg.build_storage()
     watchlist = load_watchlist(storage)
 
@@ -563,6 +574,7 @@ def train_models(
                     dry_run=dry_run,
                     target_mode=target_mode,
                     val_dates=val_dates,
+                    auth=resolved_colab_auth,
                 )
             except ValueError as exc:
                 console.print(f"[red]Error:[/red] {exc}")

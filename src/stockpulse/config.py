@@ -229,6 +229,7 @@ class AppSettings(BaseSettings):
     gemini_news_model: str = "gemini-3.5-flash-lite"
     gemini_synthesis_model: str = "gemini-3.8-flash"
     discord_webhook_url: str = ""
+    colab_auth: Literal["oauth2", "adc"] = "oauth2"
 
     def build_storage(self) -> StorageBackend:
         if self.storage_backend == "gcs":

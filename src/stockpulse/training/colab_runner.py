@@ -14,6 +14,7 @@ from stockpulse.config import Market
 from stockpulse.training.artifacts import REQUIRED_ARTIFACT_FILES
 
 SUPPORTED_COLAB_GPUS: frozenset[str] = frozenset({"T4", "L4", "G4", "A100", "H100"})
+SUPPORTED_COLAB_AUTH_MODES: frozenset[str] = frozenset({"oauth2", "adc"})
 
 COLAB_INSTALL_PACKAGES: tuple[str, ...] = (
     "lightgbm",
@@ -66,12 +67,20 @@ class ColabTrainingRunner:
         self,
         command_runner: Callable[[list[str]], Any] | None = None,
         colab_binary: str = "colab",
+        auth: str = "oauth2",
     ) -> None:
         self._command_runner = command_runner
         self.colab_binary = colab_binary
+        self.auth = auth
 
     def _default_run(self, cmd: list[str]) -> subprocess.CompletedProcess[str]:
-        proc = subprocess.run(cmd, check=False, text=True, capture_output=True)
+        proc = subprocess.run(
+            cmd,
+            check=False,
+            text=True,
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+        )
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip()
             raise RuntimeError(
@@ -105,6 +114,7 @@ class ColabTrainingRunner:
         dry_run: bool = False,
         target_mode: str = "alpha",
         val_dates: int = 20,
+        auth: str | None = None,
     ) -> ColabRunResult:
         gpu_norm = gpu.strip().upper()
         if gpu_norm not in SUPPORTED_COLAB_GPUS:
@@ -112,6 +122,17 @@ class ColabTrainingRunner:
             raise ValueError(f"Unsupported GPU {gpu!r}. Supported GPUs: {allowed}")
         if val_dates < 5:
             raise ValueError(f"val_dates must be >= 5, got {val_dates}")
+        auth_norm = (auth if auth is not None else self.auth).strip().lower()
+        if auth_norm not in SUPPORTED_COLAB_AUTH_MODES:
+            allowed_auth = ", ".join(sorted(SUPPORTED_COLAB_AUTH_MODES))
+            raise ValueError(
+                f"Unsupported Colab auth mode {auth_norm!r}. Supported modes: {allowed_auth}"
+            )
+        cmd_prefix = (
+            [self.colab_binary, "--auth", auth_norm]
+            if auth_norm != "oauth2"
+            else [self.colab_binary]
+        )
 
         if not dry_run:
             self._ensure_binary_available()
@@ -158,16 +179,16 @@ class ColabTrainingRunner:
                 encoding="utf-8",
             )
 
-            new_cmd = [self.colab_binary, "new", "-s", session, "--gpu", gpu_norm]
+            new_cmd = [*cmd_prefix, "new", "-s", session, "--gpu", gpu_norm]
             install_cmd = [
-                self.colab_binary,
+                *cmd_prefix,
                 "install",
                 "-s",
                 session,
                 *COLAB_INSTALL_PACKAGES,
             ]
             upload_src_cmd = [
-                self.colab_binary,
+                *cmd_prefix,
                 "upload",
                 "-s",
                 session,
@@ -175,7 +196,7 @@ class ColabTrainingRunner:
                 "/content/stockpulse_src.zip",
             ]
             upload_cmd = [
-                self.colab_binary,
+                *cmd_prefix,
                 "upload",
                 "-s",
                 session,
@@ -183,7 +204,7 @@ class ColabTrainingRunner:
                 "/content/colab_train.py",
             ]
             exec_cmd = [
-                self.colab_binary,
+                *cmd_prefix,
                 "exec",
                 "-s",
                 session,
@@ -197,7 +218,7 @@ class ColabTrainingRunner:
 
             download_cmds = [
                 [
-                    self.colab_binary,
+                    *cmd_prefix,
                     "download",
                     "-s",
                     session,
@@ -206,7 +227,7 @@ class ColabTrainingRunner:
                 ]
                 for filename in REQUIRED_ARTIFACT_FILES
             ]
-            stop_cmd = [self.colab_binary, "stop", "-s", session]
+            stop_cmd = [*cmd_prefix, "stop", "-s", session]
 
             planned_commands = [
                 new_cmd,

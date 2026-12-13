@@ -210,3 +210,27 @@ def test_cli_train_colab_non_dry_run_promotes_and_updates_active_version(
     )
     assert res_bad.exit_code != 0
 
+    # Verify STOCKPULSE_COLAB_AUTH env var and --colab-auth CLI override
+    res_adc_env = runner.invoke(
+        app,
+        ["train", "--market", "us", "--gpu", "L4", "--dry-run"],
+        env={**env, "STOCKPULSE_COLAB_AUTH": "adc"},
+    )
+    assert res_adc_env.exit_code == 0, res_adc_env.output
+    assert captured_kwargs["auth"] == "adc"
+
+    res_oauth_override = runner.invoke(
+        app,
+        ["train", "--market", "us", "--gpu", "L4", "--colab-auth", "oauth2", "--dry-run"],
+        env={**env, "STOCKPULSE_COLAB_AUTH": "adc"},
+    )
+    assert res_oauth_override.exit_code == 0, res_oauth_override.output
+    assert captured_kwargs["auth"] == "oauth2"
+
+    res_bad_auth = runner.invoke(
+        app,
+        ["train", "--market", "us", "--colab-auth", "invalid", "--dry-run"],
+        env=env,
+    )
+    assert res_bad_auth.exit_code != 0
+
