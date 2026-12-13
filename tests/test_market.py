@@ -406,3 +406,112 @@ def test_cached_provider_hits_storage_on_second_fetch(tmp_path: Path) -> None:
     df2 = cached.fetch_daily_history("AAPL", date(2026, 7, 1), date(2026, 7, 8))
     assert fake_yf.ticker.calls == 1
     assert len(df1) == len(df2) == 2
+
+
+def _make_single_bar_frame(close: float) -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "date": [date(2026, 7, 8)],
+            "open": [close],
+            "high": [close + 1.0],
+            "low": [close - 1.0],
+            "close": [close],
+            "volume": [1000.0],
+        }
+    )
+
+
+def test_fetch_us_auxiliary_bars_deduplicates_sorted_etfs_and_skips_empty() -> None:
+    from stockpulse.market import DAILY_BAR_COLUMNS, fetch_us_auxiliary_bars
+
+    calls: list[tuple[str, date, date]] = []
+
+    class _StubProvider:
+        def fetch_daily_history(
+            self, symbol: str, start: date, end: date, exchange: str = ""
+        ) -> pd.DataFrame:
+            calls.append((symbol, start, end))
+            if symbol == "^VIX":
+                return _make_single_bar_frame(18.5)
+            if symbol == "^TNX":
+                return _make_single_bar_frame(4.2)
+            if symbol == "XLK":
+                return _make_single_bar_frame(210.0)
+            if symbol == "XLC":
+                return pd.DataFrame(columns=DAILY_BAR_COLUMNS)
+            raise AssertionError(f"unexpected symbol: {symbol}")
+
+        def fetch_intraday_snapshot(
+            self, symbol: str, exchange: str = "", expected_date: date | None = None
+        ) -> Any:
+            raise NotImplementedError
+
+    start_d = date(2026, 6, 1)
+    end_d = date(2026, 7, 8)
+    vix_bars, tnx_bars, sector_bars = fetch_us_auxiliary_bars(
+        _StubProvider(),
+        ["NVDA", "AAPL", "GOOGL", "UNMAPPED_TICKER"],
+        start_d,
+        end_d,
+    )
+
+    assert [sym for sym, _, _ in calls] == ["^VIX", "^TNX", "XLC", "XLK"]
+    assert all(s == start_d and e == end_d for _, s, e in calls)
+    assert vix_bars is not None and float(vix_bars.iloc[0]["close"]) == pytest.approx(18.5)
+    assert tnx_bars is not None and float(tnx_bars.iloc[0]["close"]) == pytest.approx(4.2)
+    assert set(sector_bars.keys()) == {"XLK"}
+    assert float(sector_bars["XLK"].iloc[0]["close"]) == pytest.approx(210.0)
+
+
+def test_fetch_us_auxiliary_bars_degrades_gracefully_and_warns(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    from stockpulse.market import DAILY_BAR_COLUMNS, fetch_us_auxiliary_bars
+
+    class _FlakyProvider:
+        def fetch_daily_history(
+            self, symbol: str, start: date, end: date, exchange: str = ""
+        ) -> pd.DataFrame:
+            if symbol == "^VIX":
+                raise RuntimeError("vix timeout")
+            if symbol == "^TNX":
+                return pd.DataFrame(columns=DAILY_BAR_COLUMNS)
+            if symbol == "XLC":
+                raise RuntimeError("xlc unavailable")
+            if symbol == "XLK":
+                return _make_single_bar_frame(215.0)
+            raise AssertionError(f"unexpected symbol: {symbol}")
+
+        def fetch_intraday_snapshot(
+            self, symbol: str, exchange: str = "", expected_date: date | None = None
+        ) -> Any:
+            raise NotImplementedError
+
+    warnings_seen: list[str] = []
+    vix_bars, tnx_bars, sector_bars = fetch_us_auxiliary_bars(
+        _FlakyProvider(),
+        ["NVDA", "GOOGL"],
+        date(2026, 6, 1),
+        date(2026, 7, 8),
+        warn_fn=warnings_seen.append,
+    )
+
+    assert vix_bars is None
+    assert tnx_bars is None
+    assert set(sector_bars.keys()) == {"XLK"}
+    assert float(sector_bars["XLK"].iloc[0]["close"]) == pytest.approx(215.0)
+    assert len(warnings_seen) == 2
+    assert any("^VIX" in msg and "vix timeout" in msg for msg in warnings_seen)
+    assert any("XLC" in msg and "xlc unavailable" in msg for msg in warnings_seen)
+
+    with caplog.at_level(logging.WARNING, logger="stockpulse.market.providers"):
+        fetch_us_auxiliary_bars(
+            _FlakyProvider(),
+            ["NVDA", "GOOGL"],
+            date(2026, 6, 1),
+            date(2026, 7, 8),
+        )
+    assert any("^VIX" in rec.message for rec in caplog.records)
+    assert any("XLC" in rec.message for rec in caplog.records)

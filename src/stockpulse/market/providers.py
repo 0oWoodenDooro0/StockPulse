@@ -3,7 +3,7 @@ from __future__ import annotations
 import io
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Protocol, runtime_checkable
@@ -19,6 +19,7 @@ from stockpulse.market.models import (
     DAILY_BAR_COLUMNS,
     MARGIN_COLUMNS,
     IntradaySnapshot,
+    resolve_us_sector_etf,
 )
 from stockpulse.storage import StorageBackend
 
@@ -528,3 +529,46 @@ class CachedMarketDataProvider:
         return self._provider.fetch_intraday_snapshot(
             symbol, exchange=exchange, expected_date=expected_date
         )
+
+
+def fetch_us_auxiliary_bars(
+    provider: MarketDataProvider,
+    symbols: Iterable[str],
+    start_date: date,
+    end_date: date,
+    *,
+    warn_fn: Callable[[str], Any] | None = None,
+) -> tuple[pd.DataFrame | None, pd.DataFrame | None, dict[str, pd.DataFrame]]:
+    """Fetch US macro (^VIX, ^TNX) and mapped SPDR sector ETF daily bars.
+
+    Degrades gracefully per ticker on provider failures so training and serving
+    remain consistent even when an individual auxiliary series is unavailable.
+    """
+
+    def _emit_warn(msg: str) -> None:
+        if warn_fn is not None:
+            warn_fn(msg)
+        else:
+            logger.warning("%s", msg)
+
+    def _fetch_optional(ticker: str, label: str) -> pd.DataFrame | None:
+        try:
+            df = provider.fetch_daily_history(ticker, start_date, end_date)
+            return None if df.empty else df
+        except Exception as exc:
+            _emit_warn(f"Failed to fetch {label} daily history: {exc}")
+            return None
+
+    vix_bars = _fetch_optional("^VIX", "^VIX")
+    tnx_bars = _fetch_optional("^TNX", "^TNX")
+
+    sector_bars_by_etf: dict[str, pd.DataFrame] = {}
+    required_etfs = sorted(
+        {etf for sym in symbols if (etf := resolve_us_sector_etf(sym)) is not None}
+    )
+    for etf in required_etfs:
+        etf_df = _fetch_optional(etf, f"US sector ETF {etf}")
+        if etf_df is not None:
+            sector_bars_by_etf[etf] = etf_df
+
+    return vix_bars, tnx_bars, sector_bars_by_etf
