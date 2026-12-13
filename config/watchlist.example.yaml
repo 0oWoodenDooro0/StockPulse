@@ -1,0 +1,21 @@
+tw:
+  benchmark: "^TWII"
+  symbols:
+    - symbol: "2330"
+      name: "台積電"
+      exchange: "TWSE"
+    - symbol: "2317"
+      name: "鴻海"
+      exchange: "TWSE"
+    - symbol: "0050"
+      name: "元大台灣50"
+      exchange: "TWSE"
+us:
+  benchmark: "^GSPC"
+  symbols:
+    - symbol: "NVDA"
+      name: "NVIDIA"
+    - symbol: "AAPL"
+      name: "Apple"
+    - symbol: "MSFT"
+      name: "Microsoft"

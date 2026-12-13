@@ -1,0 +1,32 @@
+# Python & tooling
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.hypothesis/
+dist/
+build/
+*.egg-info/
+
+# Local secrets & private personal data
+.env
+config/portfolio.yaml
+config/watchlist.yaml
+config/risk.yaml
+
+# Runtime caches, local DBs & downloaded model artifacts
+.data/
+artifacts/
+*.db
+*.db-shm
+*.db-wal
+*.parquet
+*.onnx
+*.cbm
+*.pkl
+
+# IDE
+.idea/
+.vscode/
+.DS_Store

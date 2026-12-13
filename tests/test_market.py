@@ -1,0 +1,215 @@
+from __future__ import annotations
+
+from datetime import date, datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import httpx
+import pandas as pd
+import pytest
+
+from stockpulse.config import Market
+from stockpulse.market import (
+    CachedMarketDataProvider,
+    TradingCalendar,
+    TWMarketProvider,
+    USMarketProvider,
+    to_yfinance_ticker,
+)
+from stockpulse.storage import LocalStorage
+
+
+def test_trading_calendar_handles_tw_and_us_dst_and_holidays() -> None:
+    cal = TradingCalendar()
+
+    # TW regular weekday (2026-07-08 Wednesday): open 09:00 -> post-open 10:00 Asia/Taipei
+    tw_info = cal.session_info(Market.TW, date(2026, 7, 8))
+    assert tw_info.is_trading_day is True
+    assert tw_info.post_open_run_local is not None
+    assert tw_info.post_open_run_local.hour == 10
+    assert tw_info.post_open_run_local.minute == 0
+    assert tw_info.post_open_run_taipei is not None
+    assert tw_info.post_open_run_taipei.hour == 10
+
+    # US Summer (EDT, UTC-4): 2026-07-08 10:30 EDT == 22:30 Asia/Taipei
+    us_summer = cal.session_info(Market.US, date(2026, 7, 8))
+    assert us_summer.is_trading_day is True
+    assert us_summer.post_open_run_local is not None
+    assert (us_summer.post_open_run_local.hour, us_summer.post_open_run_local.minute) == (10, 30)
+    assert us_summer.post_open_run_taipei is not None
+    assert (us_summer.post_open_run_taipei.hour, us_summer.post_open_run_taipei.minute) == (22, 30)
+
+    # US Winter (EST, UTC-5): 2026-01-14 10:30 EST == 23:30 Asia/Taipei
+    us_winter = cal.session_info(Market.US, date(2026, 1, 14))
+    assert us_winter.is_trading_day is True
+    assert us_winter.post_open_run_taipei is not None
+    assert (us_winter.post_open_run_taipei.hour, us_winter.post_open_run_taipei.minute) == (23, 30)
+
+    # US New Year's Day holiday (2026-01-01) and weekend (2026-07-11 Saturday)
+    assert cal.is_trading_day(Market.US, date(2026, 1, 1)) is False
+    assert cal.is_trading_day(Market.TW, date(2026, 7, 11)) is False
+
+
+def test_to_yfinance_ticker_formats_tw_tpex_us_and_indices() -> None:
+    assert to_yfinance_ticker(Market.TW, "2330", exchange="TWSE") == "2330.TW"
+    assert to_yfinance_ticker(Market.TW, "8069", exchange="TPEX") == "8069.TWO"
+    assert to_yfinance_ticker(Market.TW, "^TWII") == "^TWII"
+    assert to_yfinance_ticker(Market.US, "nvda") == "NVDA"
+
+
+class _FakeTicker:
+    def __init__(self, fail_once: bool = False) -> None:
+        self.calls = 0
+        self.fail_once = fail_once
+
+    def history(self, **kwargs: Any) -> pd.DataFrame:
+        self.calls += 1
+        if self.fail_once and self.calls == 1:
+            raise RuntimeError("transient rate limit")
+        interval = kwargs.get("interval", "1d")
+        if interval == "5m":
+            idx = pd.DatetimeIndex(
+                [
+                    datetime(2026, 7, 8, 9, 30, tzinfo=ZoneInfo("America/New_York")),
+                    datetime(2026, 7, 8, 10, 25, tzinfo=ZoneInfo("America/New_York")),
+                ]
+            )
+            return pd.DataFrame(
+                {
+                    "Open": [102.0, 103.5],
+                    "High": [104.0, 105.0],
+                    "Low": [101.0, 103.0],
+                    "Close": [103.5, 104.04],
+                    "Volume": [500_000, 300_000],
+                },
+                index=idx,
+            )
+        idx = pd.DatetimeIndex([date(2026, 7, 6), date(2026, 7, 7)])
+        return pd.DataFrame(
+            {
+                "Open": [98.0, 99.0],
+                "High": [100.0, 101.0],
+                "Low": [97.0, 98.5],
+                "Close": [99.0, 100.0],
+                "Volume": [1_000_000, 1_200_000],
+            },
+            index=idx,
+        )
+
+
+class _FakeYFinance:
+    def __init__(self, fail_once: bool = False) -> None:
+        self.ticker = _FakeTicker(fail_once=fail_once)
+
+    def Ticker(self, symbol: str) -> _FakeTicker:  # noqa: N802
+        return self.ticker
+
+
+def test_us_market_provider_retries_and_builds_intraday_snapshot() -> None:
+    fake_yf = _FakeYFinance(fail_once=True)
+    provider = USMarketProvider(yf_module=fake_yf, max_retries=2, backoff_seconds=0.0)
+
+    df = provider.fetch_daily_history("NVDA", date(2026, 7, 1), date(2026, 7, 8))
+    assert list(df.columns) == ["date", "open", "high", "low", "close", "volume"]
+    assert len(df) == 2
+    assert float(df.iloc[-1]["close"]) == pytest.approx(100.0)
+
+    snap = provider.fetch_intraday_snapshot("NVDA")
+    assert snap.market is Market.US
+    assert snap.symbol == "NVDA"
+    assert snap.prev_close == Decimal("100.0")
+    assert snap.open_price == Decimal("102.0")
+    assert snap.price_1h == Decimal("104.04")
+    assert snap.high_1h == Decimal("105.0")
+    assert snap.low_1h == Decimal("101.0")
+    assert snap.volume_1h == 800_000
+    assert snap.gap_from_prev_close_pct == Decimal("0.02")
+    assert snap.change_from_open_pct == Decimal("0.02")
+
+
+def test_tw_market_provider_fetches_twse_quote_and_finmind_chips() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "mis.twse.com.tw" in str(request.url):
+            return httpx.Response(
+                200,
+                json={
+                    "msgArray": [
+                        {
+                            "c": "2330",
+                            "y": "1000.00",
+                            "o": "1010.00",
+                            "z": "1020.10",
+                            "h": "1025.00",
+                            "l": "1005.00",
+                            "v": "15200",
+                            "d": "20260708",
+                            "t": "10:00:05",
+                        }
+                    ]
+                },
+            )
+        if "api.finmindtrade.com" in str(request.url):
+            return httpx.Response(
+                200,
+                json={
+                    "status": 200,
+                    "data": [
+                        {
+                            "date": "2026-07-07",
+                            "name": "Foreign_Investor",
+                            "buy": 20000,
+                            "sell": 5000,
+                        },
+                        {
+                            "date": "2026-07-07",
+                            "name": "Investment_Trust",
+                            "buy": 3000,
+                            "sell": 1000,
+                        },
+                        {
+                            "date": "2026-07-07",
+                            "name": "Dealer_self",
+                            "buy": 1000,
+                            "sell": 2000,
+                        },
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    provider = TWMarketProvider(
+        yf_module=_FakeYFinance(),
+        http_client=client,
+        max_retries=1,
+        backoff_seconds=0.0,
+    )
+
+    snap = provider.fetch_intraday_snapshot("2330", exchange="TWSE")
+    assert snap.market is Market.TW
+    assert snap.prev_close == Decimal("1000.00")
+    assert snap.open_price == Decimal("1010.00")
+    assert snap.price_1h == Decimal("1020.10")
+    assert snap.volume_1h == 15200
+    assert snap.gap_from_prev_close_pct == Decimal("0.01")
+    assert snap.change_from_open_pct == Decimal("0.01")
+    assert snap.source == "twse_mis"
+
+    chips = provider.fetch_institutional_chips("2330", date(2026, 7, 1), date(2026, 7, 8))
+    assert list(chips.columns) == ["date", "foreign_net", "trust_net", "dealer_net"]
+    assert int(chips.iloc[0]["foreign_net"]) == 15000
+    assert int(chips.iloc[0]["trust_net"]) == 2000
+    assert int(chips.iloc[0]["dealer_net"]) == -1000
+
+
+def test_cached_provider_hits_storage_on_second_fetch(tmp_path: Path) -> None:
+    fake_yf = _FakeYFinance()
+    base = USMarketProvider(yf_module=fake_yf, max_retries=1, backoff_seconds=0.0)
+    cached = CachedMarketDataProvider(base, LocalStorage(tmp_path), Market.US)
+
+    df1 = cached.fetch_daily_history("AAPL", date(2026, 7, 1), date(2026, 7, 8))
+    df2 = cached.fetch_daily_history("AAPL", date(2026, 7, 1), date(2026, 7, 8))
+    assert fake_yf.ticker.calls == 1
+    assert len(df1) == len(df2) == 2
