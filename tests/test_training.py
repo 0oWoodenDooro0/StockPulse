@@ -813,3 +813,43 @@ def test_colab_runner_and_script_forward_val_dates_and_fetch_us_sector_etfs(
     sector_map = captured_train_kwargs["sector_bars_by_etf"]
     assert isinstance(sector_map, dict)
     assert set(sector_map.keys()) == {"XLK", "XLC"}
+
+
+def test_colab_runner_adc_auth_flag_validation_and_devnull_stdin(monkeypatch, tmp_path) -> None:
+    import subprocess
+
+    runner = ColabTrainingRunner(colab_binary="colab")
+    dry_res = runner.run(
+        market=Market.US,
+        gpu="L4",
+        output_dir=tmp_path / "out",
+        version="v_adc",
+        dry_run=True,
+        auth="adc",
+    )
+    assert len(dry_res.commands) > 0
+    for cmd in dry_res.commands:
+        assert cmd[:3] == ["colab", "--auth", "adc"]
+    assert dry_res.commands[0][3] == "new"
+    assert dry_res.commands[-1][3] == "stop"
+
+    with pytest.raises(ValueError, match="auth"):
+        runner.run(
+            market=Market.US,
+            gpu="L4",
+            output_dir=tmp_path / "out",
+            version="v_bad",
+            dry_run=True,
+            auth="kerberos",
+        )
+
+    # _default_run must pass stdin=DEVNULL so headless runs fail fast instead of hanging
+    seen_kwargs: dict[str, object] = {}
+
+    def fake_subprocess_run(cmd, **kwargs):
+        seen_kwargs.update(kwargs)
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_subprocess_run)
+    runner._default_run(["colab", "--auth", "adc", "status"])
+    assert seen_kwargs.get("stdin") is subprocess.DEVNULL
