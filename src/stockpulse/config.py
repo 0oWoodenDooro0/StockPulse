@@ -190,7 +190,12 @@ class RiskConfig(BaseModel):
                 )
             mkt = Market(market_part.strip().upper())
             sym = normalize_symbol(symbol_part)
-            normalized[f"{mkt.value}:{sym}"] = override
+            norm_key = f"{mkt.value}:{sym}"
+            if norm_key in normalized:
+                raise ValueError(
+                    f"Duplicate risk override key after normalization: {norm_key!r}"
+                )
+            normalized[norm_key] = override
         return normalized
 
     def rule_for(self, market: Market, symbol: str) -> RiskRule:
@@ -220,6 +225,7 @@ class AppSettings(BaseSettings):
     gcs_prefix: str = "stockpulse"
 
     finmind_token: str = ""
+    gemini_api_key: str = ""
     gemini_news_model: str = "gemini-2.5-flash"
     gemini_synthesis_model: str = "gemini-2.5-pro"
     discord_webhook_url: str = ""

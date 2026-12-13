@@ -1,0 +1,9 @@
+[Unit]
+Description=StockPulse TW Post-Open Advisory Timer (10:00 Asia/Taipei, Mon-Fri)
+
+[Timer]
+OnCalendar=Mon..Fri 10:00:00 Asia/Taipei
+Persistent=true
+
+[Install]
+WantedBy=timers.target

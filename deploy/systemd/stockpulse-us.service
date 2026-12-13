@@ -1,0 +1,13 @@
+[Unit]
+Description=StockPulse US Post-Open Advisory Run
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/StockPulse
+EnvironmentFile=%h/StockPulse/.env
+ExecStart=%h/StockPulse/.venv/bin/stockcli run --market us
+
+[Install]
+WantedBy=default.target
