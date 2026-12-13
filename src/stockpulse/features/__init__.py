@@ -9,6 +9,7 @@ from stockpulse.features.schema import (
     INTRADAY_FEATURES,
     SEQUENCE_FEATURES,
     TW_CHIP_FEATURES,
+    US_MACRO_FEATURES,
     FeatureSchema,
     IntradayConfirmation,
 )
@@ -23,6 +24,7 @@ __all__ = [
     "IntradayConfirmation",
     "SEQUENCE_FEATURES",
     "TW_CHIP_FEATURES",
+    "US_MACRO_FEATURES",
     "WalkForwardFold",
     "WalkForwardSplitter",
     "add_cross_sectional_ranks",

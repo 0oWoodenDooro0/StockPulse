@@ -337,6 +337,19 @@ def run_daily_advisory(
             mkt_wl.benchmark, hist_start, target_date
         )
 
+        # US macro regime bars (^VIX / ^TNX); fall back to None when unavailable
+        vix_bars: pd.DataFrame | None = None
+        tnx_bars: pd.DataFrame | None = None
+        if market is Market.US:
+            try:
+                vix_bars = mkt_provider.fetch_daily_history("^VIX", hist_start, target_date)
+            except Exception as exc:
+                logger.warning("Failed fetching ^VIX daily history: %s", exc)
+            try:
+                tnx_bars = mkt_provider.fetch_daily_history("^TNX", hist_start, target_date)
+            except Exception as exc:
+                logger.warning("Failed fetching ^TNX daily history: %s", exc)
+
         snapshots: dict[str, IntradaySnapshot] = {}
         bars_by_symbol: dict[str, pd.DataFrame] = {}
         chips_by_symbol: dict[str, pd.DataFrame | None] = {}
@@ -417,6 +430,8 @@ def run_daily_advisory(
                 chips=chips_by_symbol[sym],
                 margin=margin_by_symbol[sym],
                 market=market,
+                vix_bars=vix_bars,
+                tnx_bars=tnx_bars,
             )
             eod["symbol"] = sym
             eod_frames.append(eod)

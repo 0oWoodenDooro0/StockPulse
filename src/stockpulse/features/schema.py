@@ -34,6 +34,13 @@ TW_CHIP_FEATURES: list[str] = [
     "short_margin_ratio",
 ]
 
+US_MACRO_FEATURES: tuple[str, ...] = (
+    "vix_close_lag1",
+    "vix_ret_5d",
+    "tnx_close_lag1",
+    "tnx_chg_5d",
+)
+
 INTRADAY_FEATURES: list[str] = [
     "gap_from_prev_close_pct",
     "change_from_open_pct",

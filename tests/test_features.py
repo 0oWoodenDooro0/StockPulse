@@ -17,6 +17,7 @@ from stockpulse.features import (
     INTRADAY_FEATURES,
     SEQUENCE_FEATURES,
     TW_CHIP_FEATURES,
+    US_MACRO_FEATURES,
     FeatureSchema,
     FoldScaler,
     WalkForwardFold,
@@ -181,6 +182,62 @@ def test_build_eod_features_tw_chips_margin_anti_leakage() -> None:
         feat_tw.loc[t_idx, cols].to_numpy(),
         feat_tw_mut.loc[t_idx, cols].to_numpy(),
     )
+
+
+def test_build_eod_features_us_macro_anti_leakage_and_nan_fallback() -> None:
+    bars = _make_bars(100, seed=21)
+    bench = _make_bars(100, seed=22, base_price=5000.0)
+    vix = _make_bars(100, seed=23, base_price=18.0)
+    tnx = _make_bars(100, seed=24, base_price=4.2)
+
+    feat = build_eod_features(bars, bench, market=Market.US, vix_bars=vix, tnx_bars=tnx)
+    assert list(feat["date"]) == list(bars["date"])
+    for col in US_MACRO_FEATURES:
+        assert col in feat.columns
+
+    # Hand-computed t-1 semantics on aligned dates (same calendar grid as _make_bars)
+    t_idx = 80
+    t_date = bars.loc[t_idx, "date"]
+    assert feat.loc[t_idx, "vix_close_lag1"] == pytest.approx(vix.loc[t_idx - 1, "close"])
+    assert feat.loc[t_idx, "tnx_close_lag1"] == pytest.approx(tnx.loc[t_idx - 1, "close"])
+    assert feat.loc[t_idx, "vix_ret_5d"] == pytest.approx(
+        vix.loc[t_idx - 1, "close"] / vix.loc[t_idx - 6, "close"] - 1.0
+    )
+    assert feat.loc[t_idx, "tnx_chg_5d"] == pytest.approx(
+        tnx.loc[t_idx - 1, "close"] - tnx.loc[t_idx - 6, "close"]
+    )
+
+    # Mutate ^VIX/^TNX at date t AND all dates > t -> features at t bitwise-identical
+    vix_mut = vix.copy()
+    vix_mut.loc[t_idx:, ["open", "high", "low", "close", "volume"]] = 999.0
+    tnx_mut = tnx.copy()
+    tnx_mut.loc[t_idx:, ["open", "high", "low", "close", "volume"]] = 123.0
+    feat_mut = build_eod_features(
+        bars, bench, market=Market.US, vix_bars=vix_mut, tnx_bars=tnx_mut
+    )
+    np.testing.assert_array_equal(
+        feat.loc[feat["date"] == t_date, US_MACRO_FEATURES].to_numpy(),
+        feat_mut.loc[feat_mut["date"] == t_date, US_MACRO_FEATURES].to_numpy(),
+    )
+
+    # TW market never emits US macro columns even when macro bars are supplied
+    feat_tw = build_eod_features(
+        bars, bench, market=Market.TW, vix_bars=vix, tnx_bars=tnx
+    )
+    for col in US_MACRO_FEATURES:
+        assert col not in feat_tw.columns
+
+    # None or empty macro bars -> columns present, cleanly all-NaN
+    for vix_arg, tnx_arg in (
+        (None, None),
+        (pd.DataFrame(), pd.DataFrame(columns=["date", "close"])),
+    ):
+        feat_nan = build_eod_features(
+            bars, bench, market=Market.US, vix_bars=vix_arg, tnx_bars=tnx_arg
+        )
+        for col in US_MACRO_FEATURES:
+            assert col in feat_nan.columns
+            assert feat_nan[col].isna().all()
 
 
 def test_cross_sectional_ranks_isolated_per_date() -> None:

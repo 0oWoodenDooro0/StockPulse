@@ -443,8 +443,15 @@ def train_models(
     timeout_seconds: int = typer.Option(
         1800, "--timeout", help="Colab execution timeout in seconds."
     ),
+    target_mode: str = typer.Option(
+        "alpha",
+        "--target-mode",
+        help="Training target mode: 'alpha' (benchmark-relative) or 'absolute' (up-move).",
+    ),
 ) -> None:
     """Train versioned TW/US ensemble models via google-colab-cli GPU or local CPU."""
+    if target_mode not in ("alpha", "absolute"):
+        raise typer.BadParameter("--target-mode must be 'alpha' or 'absolute'")
     cleaned = market.strip().upper()
     markets = [Market.TW, Market.US] if cleaned == "ALL" else [_parse_market(cleaned)]
 
@@ -460,6 +467,18 @@ def train_models(
             start_d = end_d - timedelta(days=lookback_days)
             benchmark = watchlist.for_market(mkt).benchmark
             benchmark_bars = provider.fetch_daily_history(benchmark, start_d, end_d)
+            # US macro regime bars (^VIX / ^TNX); fall back to None when unavailable
+            vix_bars: object = None
+            tnx_bars: object = None
+            if mkt is Market.US:
+                try:
+                    vix_bars = provider.fetch_daily_history("^VIX", start_d, end_d)
+                except Exception as exc:
+                    logger.warning("Failed to fetch ^VIX daily history: %s", exc)
+                try:
+                    tnx_bars = provider.fetch_daily_history("^TNX", start_d, end_d)
+                except Exception as exc:
+                    logger.warning("Failed to fetch ^TNX daily history: %s", exc)
             panel: dict[str, object] = {}
             chips_by_symbol: dict[str, object] = {}
             margin_by_symbol: dict[str, object] = {}
@@ -483,13 +502,17 @@ def train_models(
                             )
                         except Exception as exc:
                             logger.warning("Failed to fetch margin balance for %s: %s", sym, exc)
-            trainer = EnsembleTrainer(storage=storage, config=TrainingConfig())
+            trainer = EnsembleTrainer(
+                storage=storage, config=TrainingConfig(target_mode=target_mode)
+            )
             res = trainer.train_from_panel(
                 market=mkt,
                 panel_by_symbol=panel,  # type: ignore[arg-type]
                 benchmark_bars=benchmark_bars,
                 chips_by_symbol=chips_by_symbol or None,  # type: ignore[arg-type]
                 margin_by_symbol=margin_by_symbol or None,  # type: ignore[arg-type]
+                vix_bars=vix_bars,  # type: ignore[arg-type]
+                tnx_bars=tnx_bars,  # type: ignore[arg-type]
                 version=version,
             )
             status_tag = "[green]PROMOTED[/green]" if res.promoted else "[yellow]REJECTED[/yellow]"
@@ -516,6 +539,7 @@ def train_models(
                     symbols=symbols,
                     env=env,
                     dry_run=dry_run,
+                    target_mode=target_mode,
                 )
             except ValueError as exc:
                 console.print(f"[red]Error:[/red] {exc}")

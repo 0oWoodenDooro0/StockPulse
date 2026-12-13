@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 
 from stockpulse.config import Market
-from stockpulse.features.schema import EOD_BASE_FEATURES, TW_CHIP_FEATURES
+from stockpulse.features.schema import EOD_BASE_FEATURES, TW_CHIP_FEATURES, US_MACRO_FEATURES
 
 
 def _normalize_date_df(df: pd.DataFrame) -> pd.DataFrame:
@@ -42,13 +42,22 @@ def build_eod_features(
     chips: pd.DataFrame | None = None,
     margin: pd.DataFrame | None = None,
     market: Market = Market.US,
+    vix_bars: pd.DataFrame | None = None,
+    tnx_bars: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """Build anti-leakage daily features using strictly ``<= t-1`` EOD data plus ``open_t``.
 
     Never accesses ``close_t``, ``high_t``, ``low_t``, ``volume_t``, or any date ``> t``.
+    For ``Market.US``, always emits the four ``US_MACRO_FEATURES`` columns derived
+    exclusively from strictly ``t-1`` (forward-filled) ``^VIX`` / ``^TNX`` closes.
     """
     if bars.empty:
-        cols = ["date", *EOD_BASE_FEATURES, *(TW_CHIP_FEATURES if market is Market.TW else [])]
+        cols = [
+            "date",
+            *EOD_BASE_FEATURES,
+            *(TW_CHIP_FEATURES if market is Market.TW else []),
+            *(US_MACRO_FEATURES if market is Market.US else []),
+        ]
         return pd.DataFrame(columns=cols)
 
     df = _normalize_date_df(bars)
@@ -159,6 +168,24 @@ def build_eod_features(
         else:
             out["margin_change_pct"] = np.nan
             out["short_margin_ratio"] = np.nan
+
+    # US macro regime features: strictly t-1 (forward-filled) ^VIX / ^TNX closes.
+    # Never accesses macro date t or any date > t; missing bars yield clean NaN columns.
+    if market is Market.US:
+        for prefix, macro_bars in (("vix", vix_bars), ("tnx", tnx_bars)):
+            if macro_bars is not None and not macro_bars.empty:
+                macro_norm = _normalize_date_df(macro_bars)
+                merged_macro = df[["date"]].merge(
+                    macro_norm[["date", "close"]], on="date", how="left"
+                )
+                lag1 = merged_macro["close"].astype(float).ffill().shift(1)
+            else:
+                lag1 = pd.Series(np.nan, index=df.index, dtype=float)
+            out[f"{prefix}_close_lag1"] = lag1
+            if prefix == "vix":
+                out["vix_ret_5d"] = _safe_div(lag1, lag1.shift(5)) - 1.0
+            else:
+                out["tnx_chg_5d"] = lag1 - lag1.shift(5)
 
     return out
 
