@@ -169,3 +169,4 @@ flowchart TD
 6. **[Completed]** **Intraday fallback freshness & window completeness guards**: Added `expected_date` staleness guard and incomplete-window structured warning to `yfinance` intraday fallback.
 7. **[Completed]** **FinMind margin units & missing-row handling**: Documented lots (`張`) denomination in `TWMarketProvider.fetch_margin_balance` and preserved missing `TodayBalance` / first-row changes as `NaN`.
 8. **[Completed]** **Duplicate normalized `RiskConfig.overrides` key collision**: `RiskConfig` now raises `ValueError` on duplicate keys after normalization.
+9. **[Deferred]** **Shared `PredictionJournal.open_from_storage` context manager**: Deduplicate `LocalStorage` vs `TemporaryDirectory` + `pull_from_storage` journal setup shared between `src/stockpulse/cli.py` (`report`) and `src/stockpulse/pipeline.py` (`_resolve_journal`).
