@@ -225,6 +225,7 @@ class AppSettings(BaseSettings):
     gcs_prefix: str = "stockpulse"
 
     finmind_token: str = ""
+    gemini_api_key: str = ""
     gemini_news_model: str = "gemini-2.5-flash"
     gemini_synthesis_model: str = "gemini-2.5-pro"
     discord_webhook_url: str = ""

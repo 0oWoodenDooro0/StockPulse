@@ -75,3 +75,37 @@ def test_cli_rejects_non_finite_decimals(tmp_path: Path) -> None:
         )
         assert res.exit_code != 0
         assert "finite" in res.output
+
+
+def test_cli_train_dry_run_and_report_and_run_holiday(tmp_path: Path) -> None:
+    env = {"STOCKPULSE_WORKSPACE_ROOT": str(tmp_path)}
+    runner.invoke(app, ["init"], env=env)
+
+    # stockcli train --dry-run plans colab commands cleanly
+    res_train = runner.invoke(
+        app, ["train", "--market", "tw", "--gpu", "L4", "--dry-run"], env=env
+    )
+    assert res_train.exit_code == 0
+    assert "colab new" in res_train.stdout
+    assert "colab stop" in res_train.stdout
+
+    # Invalid GPU rejected
+    res_bad_gpu = runner.invoke(
+        app, ["train", "--market", "us", "--gpu", "RTX9999", "--dry-run"], env=env
+    )
+    assert res_bad_gpu.exit_code != 0
+
+    # stockcli run on holiday skips cleanly
+    res_run = runner.invoke(
+        app, ["run", "--market", "us", "--date", "2026-01-01", "--dry-run"], env=env
+    )
+    assert res_run.exit_code == 0
+    assert "closed" in res_run.stdout.lower() or "skipped" in res_run.stdout.lower()
+
+    # stockcli report on empty journal reports insufficient data cleanly
+    res_report = runner.invoke(
+        app, ["report", "--market", "tw", "--date", "2026-07-10"], env=env
+    )
+    assert res_report.exit_code == 0
+    assert "TW" in res_report.stdout
+

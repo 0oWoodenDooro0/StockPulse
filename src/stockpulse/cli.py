@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from typing import Literal
 
 import typer
@@ -25,9 +26,20 @@ from stockpulse.config import (
     save_risk_config,
     save_watchlist,
 )
+from stockpulse.journal import JOURNAL_STORAGE_KEY, PredictionJournal
 from stockpulse.market import TradingCalendar
+from stockpulse.notify import format_dry_run_summary
+from stockpulse.pipeline import build_market_provider, run_daily_advisory
 from stockpulse.risk import apply_buy, apply_sell
 from stockpulse.storage import GcsStorage, LocalStorage, StorageBackend, sync_storage
+from stockpulse.training import (
+    REQUIRED_ARTIFACT_FILES,
+    ArtifactStore,
+    ColabTrainingRunner,
+    EnsembleTrainer,
+    TrainingConfig,
+    build_training_universe,
+)
 
 app = typer.Typer(
     name="stockcli",
@@ -289,29 +301,268 @@ def market_status(
     console.print(table)
 
 
-def _sync_backends(direction: Literal["push", "pull"]) -> None:
+def _sync_backends(
+    direction: Literal["push", "pull"],
+    *,
+    include_journal: bool = False,
+    include_artifacts: bool = False,
+) -> None:
     cfg = _settings()
     if not cfg.gcs_bucket:
         console.print("[red]Error:[/red] STOCKPULSE_GCS_BUCKET is not configured.")
         raise typer.Exit(code=1)
     local = LocalStorage(cfg.workspace_root)
     remote = GcsStorage(bucket_name=cfg.gcs_bucket, prefix=cfg.gcs_prefix)
+    source = local if direction == "push" else remote
+    dest = remote if direction == "push" else local
+
     keys = [WATCHLIST_KEY, PORTFOLIO_KEY, RISK_KEY]
+    if include_journal:
+        keys.append(JOURNAL_STORAGE_KEY)
+    if include_artifacts:
+        store = ArtifactStore(source)
+        for mkt in (Market.TW, Market.US):
+            pointer = store.read_active_version(mkt)
+            if pointer is not None:
+                keys.append(store.active_version_key(mkt))
+                prefix = store.artifact_prefix(mkt, pointer.version)
+                keys.extend(f"{prefix}/{fname}" for fname in REQUIRED_ARTIFACT_FILES)
+
+    synced = sync_storage(source, dest, keys)
     if direction == "push":
-        synced = sync_storage(local, remote, keys)
         console.print(f"[green]Pushed to GCS:[/green] {synced}")
     else:
-        synced = sync_storage(remote, local, keys)
         console.print(f"[green]Pulled from GCS:[/green] {synced}")
 
 
 @sync_app.command("push")
-def sync_push() -> None:
-    """Push local config YAML files to configured GCS bucket."""
-    _sync_backends("push")
+def sync_push(
+    include_journal: bool = typer.Option(
+        False, "--include-journal", help="Also push SQLite prediction journal."
+    ),
+    include_artifacts: bool = typer.Option(
+        False, "--include-artifacts", help="Also push active model artifacts."
+    ),
+) -> None:
+    """Push local config YAML files (and optional journal/artifacts) to GCS."""
+    _sync_backends(
+        "push",
+        include_journal=include_journal,
+        include_artifacts=include_artifacts,
+    )
 
 
 @sync_app.command("pull")
-def sync_pull() -> None:
-    """Pull config YAML files from configured GCS bucket to local workspace."""
-    _sync_backends("pull")
+def sync_pull(
+    include_journal: bool = typer.Option(
+        False, "--include-journal", help="Also pull SQLite prediction journal."
+    ),
+    include_artifacts: bool = typer.Option(
+        False, "--include-artifacts", help="Also pull active model artifacts."
+    ),
+) -> None:
+    """Pull config YAML files (and optional journal/artifacts) from GCS."""
+    _sync_backends(
+        "pull",
+        include_journal=include_journal,
+        include_artifacts=include_artifacts,
+    )
+
+
+@app.command("run")
+def run_advisory(
+    market: str = typer.Option(..., "--market", "-m", help="Target market: tw or us."),
+    on_date: str | None = typer.Option(
+        None, "--date", help="Override trade date (YYYY-MM-DD)."
+    ),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Preview recommendations without writing state or posting Discord."
+    ),
+    force: bool = typer.Option(
+        False, "--force", help="Run even if the date is marked closed on the exchange calendar."
+    ),
+    no_llm: bool = typer.Option(
+        False, "--no-llm", help="Skip Gemini API calls and generate deterministic summary."
+    ),
+) -> None:
+    """Run the post-open (+1h) prediction, risk, Gemini advisory, and Discord pipeline."""
+    mkt = _parse_market(market)
+    target_date = date.fromisoformat(on_date) if on_date else None
+    cfg = _settings()
+    try:
+        result = run_daily_advisory(
+            market=mkt,
+            settings=cfg,
+            trade_date=target_date,
+            dry_run=dry_run,
+            force=force,
+            use_llm=not no_llm,
+        )
+    except Exception as exc:
+        console.print(f"[red]Run failed:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if result.skipped:
+        console.print(f"[yellow]Skipped:[/yellow] {result.skip_reason}")
+        return
+
+    assert result.report is not None
+    if dry_run:
+        console.print(format_dry_run_summary(result.report, drift_report=result.drift_report))
+    else:
+        console.print(
+            f"[green]Completed {mkt.value} run[/green] ({result.trade_date.isoformat()}) | "
+            f"model={result.model_version} | records={result.journal_records_written} | "
+            f"discord_messages={len(result.discord_payloads)}"
+        )
+
+
+@app.command("train")
+def train_models(
+    market: str = typer.Option(
+        "all", "--market", "-m", help="Market to train: tw, us, or all."
+    ),
+    gpu: str = typer.Option(
+        "L4", "--gpu", help="Colab GPU accelerator: T4, L4, G4, A100, or H100."
+    ),
+    local: bool = typer.Option(
+        False, "--local", help="Run CPU training locally instead of google-colab-cli."
+    ),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Print planned Colab commands without executing."
+    ),
+    version: str | None = typer.Option(
+        None, "--version", help="Optional explicit model version tag."
+    ),
+    lookback_days: int = typer.Option(
+        730, "--lookback-days", help="Historical daily lookback window in calendar days."
+    ),
+    timeout_seconds: int = typer.Option(
+        1800, "--timeout", help="Colab execution timeout in seconds."
+    ),
+) -> None:
+    """Train versioned TW/US ensemble models via google-colab-cli GPU or local CPU."""
+    cleaned = market.strip().upper()
+    markets = [Market.TW, Market.US] if cleaned == "ALL" else [_parse_market(cleaned)]
+
+    cfg = _settings()
+    storage = cfg.build_storage()
+    watchlist = load_watchlist(storage)
+
+    for mkt in markets:
+        symbols = build_training_universe(mkt, watchlist=watchlist)
+        if local:
+            provider = build_market_provider(mkt, cfg, storage)
+            end_d = date.today()
+            start_d = end_d - timedelta(days=lookback_days)
+            benchmark = watchlist.for_market(mkt).benchmark
+            benchmark_bars = provider.fetch_daily_history(benchmark, start_d, end_d)
+            panel: dict[str, object] = {}
+            for sym in symbols:
+                bars = provider.fetch_daily_history(sym, start_d, end_d)
+                if not bars.empty:
+                    panel[sym] = bars
+            trainer = EnsembleTrainer(storage=storage, config=TrainingConfig())
+            res = trainer.train_from_panel(
+                market=mkt,
+                panel_by_symbol=panel,  # type: ignore[arg-type]
+                benchmark_bars=benchmark_bars,
+                version=version,
+            )
+            status_tag = "[green]PROMOTED[/green]" if res.promoted else "[yellow]REJECTED[/yellow]"
+            console.print(
+                f"{status_tag} {mkt.value} version={res.version} "
+                f"oos_ic_5d={res.report.oos_ic_5d:.4f} "
+                f"oos_brier_5d={res.report.oos_brier_5d:.4f} "
+                f"oos_acc_5d={res.report.oos_accuracy_5d:.2%}"
+            )
+            if res.rejection_reasons:
+                console.print(f"Rejection reasons: {', '.join(res.rejection_reasons)}")
+        else:
+            runner = ColabTrainingRunner()
+            output_dir = Path(cfg.workspace_root) / "artifacts" / mkt.value.lower()
+            env = {"STOCKPULSE_FINMIND_TOKEN": cfg.finmind_token} if cfg.finmind_token else None
+            try:
+                colab_res = runner.run(
+                    market=mkt,
+                    gpu=gpu,
+                    output_dir=output_dir,
+                    version=version,
+                    timeout_seconds=timeout_seconds,
+                    lookback_days=lookback_days,
+                    symbols=symbols,
+                    env=env,
+                    dry_run=dry_run,
+                )
+            except ValueError as exc:
+                console.print(f"[red]Error:[/red] {exc}")
+                raise typer.Exit(code=1) from exc
+            if dry_run:
+                console.print(f"[cyan]Dry-run Colab plan ({mkt.value}, GPU={gpu}):[/cyan]")
+                for cmd in colab_res.commands:
+                    console.print("  " + " ".join(cmd))
+            else:
+                console.print(
+                    f"[green]Colab training finished[/green] {mkt.value} "
+                    f"session={colab_res.session_name} output={colab_res.output_dir}"
+                )
+
+
+@app.command("report")
+def journal_report(
+    market: str = typer.Option(..., "--market", "-m", help="Market: tw or us."),
+    on_date: str | None = typer.Option(
+        None, "--date", help="As-of date YYYY-MM-DD (default today)."
+    ),
+    window: int = typer.Option(
+        20, "--window", help="Rolling trading-day window for performance & drift."
+    ),
+) -> None:
+    """Display rolling prediction performance and model drift status from SQLite journal."""
+    mkt = _parse_market(market)
+    as_of = date.fromisoformat(on_date) if on_date else date.today()
+    cfg = _settings()
+    storage = cfg.build_storage()
+
+    if isinstance(storage, LocalStorage):
+        journal = PredictionJournal(storage.root / JOURNAL_STORAGE_KEY)
+        drift = journal.compute_drift_report(
+            market=mkt, as_of_date=as_of, window_trading_days=window
+        )
+    else:
+        import tempfile
+
+        with tempfile.TemporaryDirectory(prefix="stockpulse_report_") as tmp:
+            journal = PredictionJournal(Path(tmp) / "journal.db")
+            journal.pull_from_storage(storage, JOURNAL_STORAGE_KEY)
+            drift = journal.compute_drift_report(
+                market=mkt, as_of_date=as_of, window_trading_days=window
+            )
+
+    table = Table(title=f"StockPulse Drift Report ({mkt.value} @ {as_of.isoformat()})")
+    table.add_column("Metric")
+    table.add_column("Value")
+    table.add_row("Window (trading days)", str(drift.window_trading_days))
+    table.add_row("Settled 1d / 5d samples", f"{drift.sample_count_1d} / {drift.sample_count_5d}")
+    table.add_row(
+        "Hit rate 1d",
+        f"{drift.hit_rate_1d:.2%}" if drift.hit_rate_1d is not None else "N/A",
+    )
+    table.add_row(
+        "Hit rate 5d",
+        f"{drift.hit_rate_5d:.2%}" if drift.hit_rate_5d is not None else "N/A",
+    )
+    table.add_row(
+        "Brier score 5d",
+        f"{drift.brier_score_5d:.4f}" if drift.brier_score_5d is not None else "N/A",
+    )
+    table.add_row("Spearman IC 5d", f"{drift.ic_5d:.4f}" if drift.ic_5d is not None else "N/A")
+    status_str = (
+        "INSUFFICIENT_DATA"
+        if drift.insufficient_data
+        else ("DRIFT_DETECTED" if drift.drift_detected else "HEALTHY")
+    )
+    table.add_row("Status", status_str)
+    console.print(table)
+    if drift.recommendation_banner:
+        console.print(f"[bold yellow]{drift.recommendation_banner}[/bold yellow]")

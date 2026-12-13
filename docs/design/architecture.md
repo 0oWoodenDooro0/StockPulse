@@ -161,11 +161,11 @@ flowchart TD
 
 ## 5. Tracked Phase 2–3 Follow-ups
 
-1. **Daily `peak_price` persistence update hook**: During scheduled `stockcli run` executions, persist updated `HoldingPosition.peak_price` back to `portfolio.yaml` (or storage) whenever `current_price > holding.peak_price` so trailing-stop tracking stays accurate across sessions.
-2. **Cross-currency FX / per-market denominator policy for `OVERWEIGHT`**: Define whether `total_market_value` for `OVERWEIGHT` evaluation is computed per-market (TWD vs USD separately) or converted to a single base currency via an FX rate provider before summing.
-3. **20-day intraday relative volume ratio feature**: Implement the 20-day historical same-window (+1h) relative volume ratio (`volume_1h / avg_volume_1h_20d`) in Phase 2 feature engineering.
-4. **`auto_adjust` alignment for ex-dividend daily vs intraday bars**: Align `prev_close` / daily history (`auto_adjust=True` vs `auto_adjust=False`) on ex-dividend dates so `gap_from_prev_close_pct` and daily features remain consistent with unadjusted intraday quotes.
-5. **`AppSettings.data_dir` / `config_dir` wiring**: Either wire `AppSettings.data_dir` and `AppSettings.config_dir` into storage key resolution or remove the unused fields in a future cleanup.
-6. **Intraday fallback freshness & window completeness guards**: Add `expected_date` freshness checking to the `yfinance` intraday fallback, warn/flag if TWSE MIS runs materially after `10:05` or if the 1h bar window is incomplete (e.g., delayed TW `yfinance` bars), and tighten the final `first_ts + 1h` fallback.
-7. **FinMind margin units & missing-row handling**: Document that FinMind margin/short balances are denominated in lots (`張`), keep missing `TodayBalance` / first-row change as `NaN` rather than silent `0` for Phase 2 feature engineering.
-8. **Duplicate normalized `RiskConfig.overrides` key collision**: Reject duplicate keys after normalization (e.g. both `tw:0050` and `TW:0050` in the same YAML) with an explicit `ValueError`.
+1. **[Completed]** **Daily `peak_price` persistence update hook**: Implemented in `stockpulse.pipeline.run_daily_advisory` (persists updated `HoldingPosition.peak_price` to `portfolio.yaml` on non-dry-run executions whenever `price_1h > peak_price`).
+2. **[Completed]** **Cross-currency FX / per-market denominator policy for `OVERWEIGHT`**: Resolved as per-market native-currency denominator (`TWD` for TW runs, `USD` for US runs) in `run_daily_advisory`.
+3. **[Completed]** **20-day intraday relative volume ratio feature**: Implemented `relative_volume_1h_20d` in `stockpulse.features.build_intraday_confirmation` with `NaN` fallback when historical 1h volume samples are absent.
+4. **[Deferred]** **`auto_adjust` alignment for ex-dividend daily vs intraday bars**: Align `prev_close` / daily history (`auto_adjust=True` vs `auto_adjust=False`) on ex-dividend dates so `gap_from_prev_close_pct` and daily features remain consistent with unadjusted intraday quotes.
+5. **[Deferred]** **`AppSettings.data_dir` / `config_dir` wiring**: Either wire `AppSettings.data_dir` and `AppSettings.config_dir` into storage key resolution or remove the unused fields in a future cleanup.
+6. **[Completed]** **Intraday fallback freshness & window completeness guards**: Added `expected_date` staleness guard and incomplete-window structured warning to `yfinance` intraday fallback.
+7. **[Completed]** **FinMind margin units & missing-row handling**: Documented lots (`張`) denomination in `TWMarketProvider.fetch_margin_balance` and preserved missing `TodayBalance` / first-row changes as `NaN`.
+8. **[Completed]** **Duplicate normalized `RiskConfig.overrides` key collision**: `RiskConfig` now raises `ValueError` on duplicate keys after normalization.
