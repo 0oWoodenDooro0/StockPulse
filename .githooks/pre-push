@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(git rev-parse --show-toplevel)"
+cd "$ROOT_DIR"
+
+echo "==> Running pre-push guardrail: ruff + pytest..."
+uv run ruff check src tests
+uv run pytest

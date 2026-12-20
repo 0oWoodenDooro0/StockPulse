@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(git rev-parse --show-toplevel)"
+cd "$ROOT_DIR"
+
+staged=$(git diff --cached --name-only --diff-filter=ACMR)
+if [ -z "$staged" ]; then
+  exit 0
+fi
+
+# 1. Block personal config / secret files from ever being committed.
+blocked=$(printf '%s\n' "$staged" | grep -E '(^|/)\.env(\..+)?$|^config/(portfolio|watchlist|risk)\.yaml$' || true)
+if [ -n "$blocked" ]; then
+  echo "ERROR: pre-commit blocked sensitive/personal file(s):" >&2
+  printf '  - %s\n' $blocked >&2
+  exit 1
+fi
+
+# 2. Run ruff lint when Python files or pyproject.toml are staged.
+if printf '%s\n' "$staged" | grep -qE '^(src|tests)/.*\.py$|^pyproject\.toml$'; then
+  echo "==> Running pre-commit guardrail: uv run ruff check src tests..."
+  uv run ruff check src tests
+fi
