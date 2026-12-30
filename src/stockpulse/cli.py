@@ -12,7 +12,7 @@ from rich.console import Console
 from rich.table import Table
 
 from stockpulse.backtest import BacktestRunner
-from stockpulse.config import AppSettings, dedupe_tw_symbols, normalize_tw_symbol
+from stockpulse.config import AppSettings, StrategyMode, dedupe_tw_symbols, normalize_tw_symbol
 from stockpulse.journal import IntradayJournal, JournalTradeRecord
 from stockpulse.market.calendar import TAIPEI_TZ, TWSessionCalendar
 from stockpulse.market.fugle import FugleRestClient, FugleStreamClient
@@ -27,7 +27,7 @@ from stockpulse.risk.engine import (
     compute_cost_adjusted_be,
 )
 from stockpulse.risk.swing import OpenSwingPosition, SwingRiskEngine
-from stockpulse.runner import run_scan, run_watch
+from stockpulse.runner import load_swing_risk_engine, run_scan, run_watch
 from stockpulse.scheduler import run_serve
 
 app = typer.Typer(
@@ -106,23 +106,26 @@ def _parse_price(label: str, raw: str) -> Decimal:
     return value
 
 
+def _resolve_strategy_mode(raw_mode: str | None, settings: AppSettings) -> AppSettings:
+    """Return ``settings`` with an optional CLI ``--mode`` override applied."""
+    if raw_mode is None:
+        return settings
+    try:
+        resolved = StrategyMode(raw_mode.strip().lower())
+    except ValueError as exc:
+        typer.echo(
+            f"Error: Invalid --mode {raw_mode!r}. Expected swing or intraday.",
+            err=True,
+        )
+        raise typer.Exit(code=1) from exc
+    return settings.model_copy(update={"strategy_mode": resolved})
+
+
 def _load_swing_engine(
     journal: IntradayJournal, settings: AppSettings
 ) -> SwingRiskEngine:
     """Rebuild a ``SwingRiskEngine`` from persisted state, or initialize from settings."""
-    state = journal.get_portfolio_state(mode="swing")
-    if state is not None:
-        return SwingRiskEngine.from_state(state)
-    engine = SwingRiskEngine(
-        settings.account_equity,
-        risk_pct=settings.swing_risk_pct,
-        max_positions=settings.swing_max_positions,
-        max_drawdown_pct=settings.swing_max_drawdown_pct,
-    )
-    # Recover any persisted positions even if the swing state row was lost.
-    for position in journal.list_open_positions():
-        engine.state.open_positions[position.symbol] = position
-    return engine
+    return load_swing_risk_engine(journal, settings)
 
 
 def _swing_fee_kwargs(settings: AppSettings) -> dict[str, object]:
@@ -438,12 +441,17 @@ def scan(
         default=None,
         help="Optional TW tickers to scan (defaults to STOCKPULSE_SYMBOLS).",
     ),
+    mode: str | None = typer.Option(
+        None,
+        "--mode",
+        help="Strategy mode: swing or intraday (defaults to STOCKPULSE_STRATEGY_MODE).",
+    ),
     dry_run: bool = typer.Option(False, "--dry-run", help="Skip outbound Discord HTTP posts."),
     notify: bool = typer.Option(False, "--notify", help="Send summary embed to Discord."),
 ) -> None:
     """Run a throttled REST Auction Market snapshot scan across Taiwan symbols."""
     _configure_logging()
-    settings = AppSettings()
+    settings = _resolve_strategy_mode(mode, AppSettings())
     try:
         target_symbols = _resolve_symbols(symbols, settings)
     except ValueError as exc:
@@ -472,10 +480,15 @@ def scan(
             dry_run=dry_run,
         )
 
-    table = Table(title=f"StockPulse Scan ({len(rows)} symbols)")
+    va_col = "Prior Weekly VAL/POC/VAH" if settings.strategy_mode == StrategyMode.SWING else (
+        "Prior VAL/POC/VAH"
+    )
+    table = Table(
+        title=f"StockPulse Scan [{settings.strategy_mode.value}] ({len(rows)} symbols)"
+    )
     table.add_column("Symbol", style="cyan")
     table.add_column("Name")
-    table.add_column("Prior VAL/POC/VAH")
+    table.add_column(va_col)
     table.add_column("Last", justify="right")
     table.add_column("State")
     table.add_column("LVNs")
@@ -515,6 +528,11 @@ def watch(
         default=None,
         help="TW tickers to stream on Fugle trades channel (max 5 on Free Tier).",
     ),
+    mode: str | None = typer.Option(
+        None,
+        "--mode",
+        help="Strategy mode: swing or intraday (defaults to STOCKPULSE_STRATEGY_MODE).",
+    ),
     dry_run: bool = typer.Option(False, "--dry-run", help="Skip outbound Discord HTTP posts."),
     aggressive_profit_roll: bool = typer.Option(
         False,
@@ -524,7 +542,7 @@ def watch(
 ) -> None:
     """Stream real-time Fugle trades prints (<= 5 symbols) with deterministic risk & alerts."""
     _configure_logging()
-    settings = AppSettings()
+    settings = _resolve_strategy_mode(mode, AppSettings())
     try:
         target_symbols = _resolve_symbols(symbols, settings)
     except ValueError as exc:
@@ -557,12 +575,17 @@ def watch(
             cache_dir=cache_dir,
         ) as rest_client,
     ):
-        existing_session = journal.get_daily_session(today)
-        risk_engine = IntradayRiskEngine(settings.account_equity, today)
-        if existing_session is not None:
-            risk_engine.state = existing_session
+        risk_engine: IntradayRiskEngine | SwingRiskEngine
+        if settings.strategy_mode == StrategyMode.SWING:
+            risk_engine = load_swing_risk_engine(journal, settings)
+            journal.upsert_portfolio_state(risk_engine.state, mode="swing")
         else:
-            journal.upsert_daily_session(risk_engine.state)
+            existing_session = journal.get_daily_session(today)
+            risk_engine = IntradayRiskEngine(settings.account_equity, today)
+            if existing_session is not None:
+                risk_engine.state = existing_session
+            else:
+                journal.upsert_daily_session(risk_engine.state)
 
         stream_client = FugleStreamClient(
             settings.fugle_api_key,
@@ -580,6 +603,7 @@ def watch(
                 notifier=notifier,
                 dry_run=dry_run,
                 aggressive_profit_roll=aggressive_profit_roll,
+                session_date=today,
             )
         )
 
@@ -591,6 +615,11 @@ def serve(
     symbols: list[str] | None = typer.Argument(
         default=None,
         help="TW tickers to monitor on trading days (max 5 on Free Tier).",
+    ),
+    mode: str | None = typer.Option(
+        None,
+        "--mode",
+        help="Strategy mode: swing or intraday (defaults to STOCKPULSE_STRATEGY_MODE).",
     ),
     once: bool = typer.Option(
         False,
@@ -604,9 +633,9 @@ def serve(
         help="Cap post-profit risk using realized intraday profit (worst-case daily PnL >= 0).",
     ),
 ) -> None:
-    """Auto-start on XTAI trading days, supervise intraday stream, and emit lifecycle alerts."""
+    """Auto-start on XTAI trading days, supervise live stream, and emit lifecycle alerts."""
     _configure_logging()
-    settings = AppSettings()
+    settings = _resolve_strategy_mode(mode, AppSettings())
     try:
         target_symbols = _resolve_symbols(symbols, settings)
     except ValueError as exc:
@@ -678,6 +707,11 @@ def backtest(
     symbol: str = typer.Argument(..., help="Taiwan ticker symbol (e.g. 2330)."),
     start: str = typer.Option(..., "--start", help="Start date (YYYY-MM-DD)."),
     end: str = typer.Option(..., "--end", help="End date (YYYY-MM-DD)."),
+    mode: str | None = typer.Option(
+        None,
+        "--mode",
+        help="Strategy mode: swing or intraday (defaults to STOCKPULSE_STRATEGY_MODE).",
+    ),
     record: bool = typer.Option(
         False,
         "--record",
@@ -686,7 +720,7 @@ def backtest(
 ) -> None:
     """Run a zero-lookahead historical replay using OrderflowMode.BAR_PROXY."""
     _configure_logging()
-    settings = AppSettings()
+    settings = _resolve_strategy_mode(mode, AppSettings())
     try:
         norm_symbol = normalize_tw_symbol(symbol)
     except ValueError as exc:
@@ -720,6 +754,7 @@ def backtest(
     )
     table.add_column("Metric", style="cyan")
     table.add_column("Value", justify="right", style="bold")
+    table.add_row("Strategy Mode", report.strategy_mode.value)
     table.add_row("Orderflow Mode", report.orderflow_mode.value)
     table.add_row("Trading Days Evaluated", str(report.trading_days_evaluated))
     table.add_row("Starting Equity", f"{report.starting_equity} TWD")
@@ -739,7 +774,13 @@ def backtest(
     table.add_row("Profit Factor", pf)
     table.add_row("Expectancy", f"{report.summary.expectancy.quantize(Decimal('0.01'))} TWD")
     table.add_row("Max Drawdown", f"{report.summary.max_drawdown} TWD")
-    table.add_row("Daily Halts", str(report.daily_halts))
+    halts_label = (
+        "Drawdown Halts" if report.strategy_mode == StrategyMode.SWING else "Daily Halts"
+    )
+    table.add_row(halts_label, str(report.daily_halts))
+    if report.strategy_mode == StrategyMode.SWING or report.open_positions_at_end > 0:
+        table.add_row("Open Positions", str(report.open_positions_at_end))
+        table.add_row("Ending Unrealized PnL", f"{report.ending_unrealized_pnl} TWD")
     console.print(table)
 
 
@@ -754,17 +795,23 @@ def journal_cmd(
     mode: str | None = typer.Option(
         None,
         "--mode",
-        help="Filter trades by mode: LIVE or BACKTEST.",
+        help="Filter trades by mode: LIVE, BACKTEST, SWING_LIVE, SWING_BACKTEST, or ALL.",
     ),
 ) -> None:
-    """Display SQLite intraday journal summary and recent trade records."""
+    """Display SQLite journal summary and recent trade records."""
     settings = AppSettings()
+    valid_modes = {"LIVE", "BACKTEST", "SWING_LIVE", "SWING_BACKTEST", "ALL"}
     norm_mode: str | None = None
     if mode is not None:
-        norm_mode = mode.strip().upper()
-        if norm_mode not in {"LIVE", "BACKTEST"}:
-            typer.echo(f"Error: Invalid --mode {mode!r}. Expected LIVE or BACKTEST.", err=True)
+        raw = mode.strip().upper()
+        if raw not in valid_modes:
+            typer.echo(
+                f"Error: Invalid --mode {mode!r}. "
+                "Expected LIVE, BACKTEST, SWING_LIVE, SWING_BACKTEST, or ALL.",
+                err=True,
+            )
             raise typer.Exit(code=1)
+        norm_mode = None if raw == "ALL" else raw
 
     journal_path = settings.data_dir / "journal.db"
     with IntradayJournal(journal_path) as journal:

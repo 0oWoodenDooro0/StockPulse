@@ -14,7 +14,7 @@ from hypothesis import given
 from hypothesis import settings as h_settings
 from hypothesis import strategies as st
 
-from stockpulse.config import AppSettings
+from stockpulse.config import AppSettings, StrategyMode
 from stockpulse.engine.state_machine import EngineState, SignalEventType
 from stockpulse.journal import IntradayJournal
 from stockpulse.journal.store import JournalTradeRecord
@@ -337,7 +337,11 @@ async def test_run_serve_once_full_day_wall_clock_eod_flatten_and_summary(
         clock=clock,
         hold_open_after_prints=True,
     )
-    settings = AppSettings(account_equity=Decimal("1000000"), data_dir=tmp_path)
+    settings = AppSettings(
+        strategy_mode=StrategyMode.INTRADAY,
+        account_equity=Decimal("1000000"),
+        data_dir=tmp_path,
+    )
     notifier = _RecordingNotifier()
 
     with IntradayJournal(tmp_path / "journal.db") as journal:
@@ -373,7 +377,11 @@ async def test_run_serve_once_full_day_wall_clock_eod_flatten_and_summary(
 async def test_run_serve_once_skips_non_trading_day_and_after_close(tmp_path: Path) -> None:
     from stockpulse.scheduler import run_serve
 
-    settings = AppSettings(account_equity=Decimal("1000000"), data_dir=tmp_path)
+    settings = AppSettings(
+        strategy_mode=StrategyMode.INTRADAY,
+        account_equity=Decimal("1000000"),
+        data_dir=tmp_path,
+    )
     rest = _FakeRest(_meta_2330(), {})
     stream = _FakeStream(prints_by_call=[])
     notifier = _RecordingNotifier()
@@ -438,7 +446,11 @@ async def test_run_serve_continuous_skips_weekend_and_runs_two_trading_days(
         clock=clock,
         hold_open_after_prints=True,
     )
-    settings = AppSettings(account_equity=Decimal("1000000"), data_dir=tmp_path)
+    settings = AppSettings(
+        strategy_mode=StrategyMode.INTRADAY,
+        account_equity=Decimal("1000000"),
+        data_dir=tmp_path,
+    )
     notifier = _RecordingNotifier()
 
     with IntradayJournal(tmp_path / "journal.db") as journal:
@@ -472,7 +484,11 @@ async def test_run_serve_mid_session_resume_restores_journal_and_marks_resumed(
     clock = _FakeClock(datetime(2026, 1, 5, 10, 15, tzinfo=TAIPEI_TZ))
     rest = _FakeRest(_meta_2330(), {"2330": _prior_5m_bars("2330", date(2026, 1, 2))})
     stream = _FakeStream(prints_by_call=[[]], clock=clock, hold_open_after_prints=True)
-    settings = AppSettings(account_equity=Decimal("1000000"), data_dir=tmp_path)
+    settings = AppSettings(
+        strategy_mode=StrategyMode.INTRADAY,
+        account_equity=Decimal("1000000"),
+        data_dir=tmp_path,
+    )
     notifier = _RecordingNotifier()
 
     with IntradayJournal(tmp_path / "journal.db") as journal:
@@ -521,7 +537,11 @@ async def test_run_serve_recovers_from_stream_error_and_bootstrap_failure_with_a
         clock=clock,
         hold_open_after_prints=True,
     )
-    settings = AppSettings(account_equity=Decimal("1000000"), data_dir=tmp_path)
+    settings = AppSettings(
+        strategy_mode=StrategyMode.INTRADAY,
+        account_equity=Decimal("1000000"),
+        data_dir=tmp_path,
+    )
     notifier = _RecordingNotifier()
 
     with (
@@ -573,7 +593,11 @@ async def test_run_serve_alerts_and_reconnects_on_premature_clean_stream_close(
             await asyncio.Future()
 
     stream = _PrematureThenHoldStream(prints_by_call=[], clock=clock)
-    settings = AppSettings(account_equity=Decimal("1000000"), data_dir=tmp_path)
+    settings = AppSettings(
+        strategy_mode=StrategyMode.INTRADAY,
+        account_equity=Decimal("1000000"),
+        data_dir=tmp_path,
+    )
     notifier = _RecordingNotifier()
 
     with (
@@ -607,7 +631,11 @@ async def test_run_serve_graceful_stop_does_not_emit_fake_eod_summary(tmp_path: 
     clock = _FakeClock(datetime(2026, 1, 5, 9, 5, tzinfo=TAIPEI_TZ))
     rest = _FakeRest(_meta_2330(), {"2330": _prior_5m_bars("2330", date(2026, 1, 2))})
     stream = _FakeStream(prints_by_call=[[]], clock=clock, hold_open_after_prints=True)
-    settings = AppSettings(account_equity=Decimal("1000000"), data_dir=tmp_path)
+    settings = AppSettings(
+        strategy_mode=StrategyMode.INTRADAY,
+        account_equity=Decimal("1000000"),
+        data_dir=tmp_path,
+    )
     notifier = _RecordingNotifier()
     stop_event = asyncio.Event()
 
@@ -642,7 +670,11 @@ async def test_run_serve_rejects_over_five_symbols_before_sleeping(tmp_path: Pat
     clock = _FakeClock(datetime(2026, 1, 4, 10, 0, tzinfo=TAIPEI_TZ))
     rest = _FakeRest({}, {})
     stream = _FakeStream(prints_by_call=[])
-    settings = AppSettings(account_equity=Decimal("1000000"), data_dir=tmp_path)
+    settings = AppSettings(
+        strategy_mode=StrategyMode.INTRADAY,
+        account_equity=Decimal("1000000"),
+        data_dir=tmp_path,
+    )
     notifier = _RecordingNotifier()
 
     with (

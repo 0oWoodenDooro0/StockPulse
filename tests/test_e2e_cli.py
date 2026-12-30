@@ -1330,13 +1330,23 @@ def test_cli_scan_backtest_and_journal(
     monkeypatch.setattr("stockpulse.cli.FugleRestClient", _CtxFakeRest)
 
     runner = CliRunner()
-    scan_res = runner.invoke(app, ["scan", "2330", "--dry-run"])
+    scan_res = runner.invoke(app, ["scan", "2330", "--mode", "intraday", "--dry-run"])
     assert scan_res.exit_code == 0, scan_res.output
     assert "2330" in scan_res.output
 
     bt_res = runner.invoke(
         app,
-        ["backtest", "2330", "--start", "2026-01-05", "--end", "2026-01-05", "--record"],
+        [
+            "backtest",
+            "2330",
+            "--start",
+            "2026-01-05",
+            "--end",
+            "2026-01-05",
+            "--mode",
+            "intraday",
+            "--record",
+        ],
     )
     assert bt_res.exit_code == 0, bt_res.output
     assert "BAR_PROXY" in bt_res.output
@@ -1351,7 +1361,9 @@ def test_cli_scan_backtest_and_journal(
 
     bad_mode = runner.invoke(app, ["journal", "--mode", "INVALID"])
     assert bad_mode.exit_code != 0
-    assert "LIVE or BACKTEST" in bad_mode.output
+    assert "SWING_LIVE" in bad_mode.output
+    assert "SWING_BACKTEST" in bad_mode.output
+    assert "ALL" in bad_mode.output
 
 
 def test_cli_has_no_legacy_references() -> None:
