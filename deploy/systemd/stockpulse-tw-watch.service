@@ -1,13 +1,15 @@
 [Unit]
-Description=StockPulse Taiwan (XTAI) Intraday Auction Market & Orderflow Watcher
+Description=StockPulse Taiwan (XTAI) Trading-Day Supervisor & Orderflow Notifier
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
 WorkingDirectory=/opt/stockpulse
+Environment=TZ=Asia/Taipei
 EnvironmentFile=/opt/stockpulse/.env
-ExecStart=/opt/stockpulse/.venv/bin/stockcli watch
+# Runs continuously across XTAI trading days (append --once if driven by systemd.timer)
+ExecStart=/opt/stockpulse/.venv/bin/stockcli serve
 Restart=on-failure
 RestartSec=15
 TimeoutStopSec=30

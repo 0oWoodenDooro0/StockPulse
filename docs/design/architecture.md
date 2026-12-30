@@ -37,10 +37,11 @@ flowchart TD
 | `stockpulse.engine` | `VolumeProfile`, `find_impulse_lvns`, `OrderflowTracker`, `BarOrderflowProxy`, `SymbolAuctionEngine` | 前日 70% Value Area、Q1 脈衝 LVN、統計異常大單（`P99` + log-MAD `>= 3.5`）、吸收與實體確認 K、`Direction -> Location -> Trigger` 狀態機 |
 | `stockpulse.risk` | `IntradayRiskEngine`, `calculate_trade_pnl`, `compute_cost_adjusted_be` | 全程 `Decimal` 精確計算：台股法定手續費（低消 20 TWD）與 `0.15%` 當沖證交稅、單筆 `0.25%` 風險、當日 `2.0%` 硬性停機（`DAILY_LOSS_HALT`）、每日歸零與利潤滾動、含成本保本價 |
 | `stockpulse.journal` | `IntradayJournal`, `JournalTradeRecord`, `JournalSummary` | 本地 SQLite 帳本：每日風控快照、訊號事件、`LIVE` / `BACKTEST` 交易紀錄與 `Decimal` 績效彙總 |
-| `stockpulse.notify` | `DiscordNotifier`, `redact_webhook_url` | 繁體中文 Rich Embed 格式化（涵蓋所有 `SignalEventType`、`DAILY_LOSS_HALT` 與掃描摘要）、Token 遮罩與網路降級保護（`status=DEGRADED`） |
+| `stockpulse.notify` | `DiscordNotifier`, `redact_webhook_url` | 繁體中文 Rich Embed 格式化（涵蓋所有 `SignalEventType`、`DAILY_LOSS_HALT`、掃描摘要、盤前就緒、盤後結算與系統異常告警）、Token 遮罩與網路降級保護（`status=DEGRADED`） |
 | `stockpulse.backtest` | `BacktestRunner`, `BacktestReport` | 嚴格逐日零前視偏差回測，強制標示 `OrderflowMode.BAR_PROXY`、每日風控重置、含成本保本移動與 `13:15` 強制平倉 |
-| `stockpulse.runner` | `SymbolScanRow`, `run_scan`, `run_watch` | 單股錯誤隔離掃描、即時 `<= 5` 檔串流協調與風控/日誌/Discord 串接 |
-| `stockpulse.cli` | `stockcli` | 提供 `market status`、`scan`、`watch`、`backtest`、`journal` 五組指令 |
+| `stockpulse.runner` | `SymbolScanRow`, `WatchBootstrapResult`, `bootstrap_watch_session`, `run_scan`, `run_watch` | 單股錯誤隔離掃描、盤前 bootstrap 與即時 `<= 5` 檔串流協調與風控/日誌/Discord 串接 |
+| `stockpulse.scheduler` | `SessionSummary`, `run_trading_session`, `run_serve` | `XTAI` 交易日自動排程監督器：休市日休眠、盤前自動喚醒、時鐘級 `13:15` 強平護欄、收盤後自動停止與盤後摘要、斷線退避重連 |
+| `stockpulse.cli` | `stockcli` | 提供 `market status`、`serve`、`scan`、`watch`、`backtest`、`journal` 六組指令 |
 
 ---
 

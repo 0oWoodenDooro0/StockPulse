@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from datetime import date
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -12,6 +14,7 @@ from stockpulse.engine.state_machine import SignalEvent, SignalEventType
 from stockpulse.risk.engine import DailySessionRiskState, SizingDecision
 
 if TYPE_CHECKING:
+    from stockpulse.journal.store import JournalTradeRecord
     from stockpulse.runner import SymbolScanRow
 
 logger = logging.getLogger(__name__)
@@ -250,6 +253,152 @@ class DiscordNotifier:
                     "color": 0x2980B9,
                     "fields": fields[:25],
                     "footer": {"text": "StockPulse XTAI • Auction Market Scan"},
+                }
+            ]
+        }
+
+    def format_session_start_embed(
+        self,
+        session_date: date,
+        rows: Sequence[SymbolScanRow],
+        *,
+        risk_state: DailySessionRiskState,
+        resumed: bool = False,
+    ) -> dict[str, Any]:
+        """Format a Traditional Chinese Rich Embed for pre-market or mid-session startup."""
+        active_count = sum(1 for row in rows if not row.degraded_reason)
+        degraded_count = len(rows) - active_count
+        title_prefix = "盤中恢復監控" if resumed else "盤前就緒"
+        description = (
+            "交易時段內重新接入 Fugle 即時成交串流。"
+            if resumed
+            else "今日台股交易日已完成前日價值區初始化，準備進入盤中監控。"
+        )
+        fields: list[dict[str, Any]] = [
+            {"name": "交易日期", "value": session_date.isoformat(), "inline": True},
+            {
+                "name": "當日起始資金",
+                "value": f"{risk_state.starting_equity} TWD",
+                "inline": True,
+            },
+            {
+                "name": "監控標的",
+                "value": f"{active_count} 檔就緒 / {degraded_count} 檔降級",
+                "inline": True,
+            },
+        ]
+        for row in rows:
+            label = f"{row.symbol} {row.name}".strip()
+            if row.degraded_reason:
+                value = f"DEGRADED ({row.degraded_reason})"
+            else:
+                dt_label = "可當沖" if row.can_day_trade else "不可當沖"
+                value = (
+                    f"前日 VAL: `{row.prior_val}` / POC: `{row.prior_poc}` / "
+                    f"VAH: `{row.prior_vah}` | {dt_label} | 狀態: `{row.state}`"
+                )
+            fields.append({"name": label, "value": value, "inline": False})
+
+        return {
+            "embeds": [
+                {
+                    "title": f"[{title_prefix}] {session_date.isoformat()} 台股當沖監控啟動",
+                    "description": description,
+                    "color": 0x1F8B4C if degraded_count == 0 else 0xE67E22,
+                    "fields": fields[:25],
+                    "footer": {"text": "StockPulse XTAI • Trading-Day Supervisor"},
+                }
+            ]
+        }
+
+    def format_eod_summary_embed(
+        self,
+        session_date: date,
+        *,
+        risk_state: DailySessionRiskState,
+        signal_counts: Mapping[str, int],
+        trades: Sequence[JournalTradeRecord],
+    ) -> dict[str, Any]:
+        """Format a Traditional Chinese Rich Embed summarizing the completed trading day."""
+        wins = sum(1 for t in trades if t.net_pnl > Decimal("0"))
+        losses = sum(1 for t in trades if t.net_pnl < Decimal("0"))
+        gross_pnl = sum((t.gross_pnl for t in trades), Decimal("0"))
+        total_costs = sum((t.fees_and_tax for t in trades), Decimal("0"))
+        trade_net_pnl = sum((t.net_pnl for t in trades), Decimal("0"))
+        ending_equity = risk_state.starting_equity + risk_state.realized_pnl
+
+        total_signals = sum(signal_counts.values())
+        signal_summary = (
+            " | ".join(f"`{k}`: {v}" for k, v in sorted(signal_counts.items()) if v > 0)
+            if total_signals > 0
+            else "今日無訊號觸發"
+        )
+        halt_status = (
+            f"已停機 ({risk_state.halt_reason or 'DAILY_LOSS_HALT'})"
+            if risk_state.halted
+            else "正常"
+        )
+        color = (
+            0xC0392B
+            if risk_state.halted or risk_state.realized_pnl < Decimal("0")
+            else 0x2ECC71 if risk_state.realized_pnl > Decimal("0") else 0x3498DB
+        )
+        fields: list[dict[str, Any]] = [
+            {
+                "name": "起始 / 結算資金",
+                "value": f"{risk_state.starting_equity} → {ending_equity} TWD",
+                "inline": True,
+            },
+            {"name": "當日已實現淨損益", "value": f"{risk_state.realized_pnl} TWD", "inline": True},
+            {"name": "風控狀態", "value": halt_status, "inline": True},
+            {
+                "name": "平倉筆數 (勝 / 負)",
+                "value": f"{len(trades)} 筆 ({wins} 勝 / {losses} 負)",
+                "inline": True,
+            },
+            {"name": "毛損益 / 稅費", "value": f"{gross_pnl} / {total_costs} TWD", "inline": True},
+            {"name": "紀錄淨損益", "value": f"{trade_net_pnl} TWD", "inline": True},
+            {
+                "name": f"盤中訊號統計 ({total_signals} 筆)",
+                "value": signal_summary,
+                "inline": False,
+            },
+        ]
+
+        return {
+            "embeds": [
+                {
+                    "title": f"[盤後摘要] {session_date.isoformat()} 台股當沖結算",
+                    "description": "當日監控已於收盤後結束，系統將休眠至下一個台股交易日。",
+                    "color": color,
+                    "fields": fields[:25],
+                    "footer": {"text": "StockPulse XTAI • End-of-Day Summary"},
+                }
+            ]
+        }
+
+    def format_system_alert_embed(
+        self,
+        title: str,
+        message: str,
+        *,
+        level: str = "WARNING",
+        fields: Sequence[tuple[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        """Format a Traditional Chinese Rich Embed for supervisor/stream system alerts."""
+        norm_level = level.strip().upper()
+        color = 0xE74C3C if norm_level in {"ERROR", "CRITICAL"} else 0xF39C12
+        embed_fields = [
+            {"name": name, "value": value, "inline": True} for name, value in (fields or [])
+        ]
+        return {
+            "embeds": [
+                {
+                    "title": f"[系統告警 • {norm_level}] {title}",
+                    "description": message,
+                    "color": color,
+                    "fields": embed_fields[:25],
+                    "footer": {"text": "StockPulse XTAI • System Health Guard"},
                 }
             ]
         }

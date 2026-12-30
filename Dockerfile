@@ -26,9 +26,13 @@ WORKDIR /app
 COPY --from=builder --chown=stockpulse:stockpulse /app/.venv /app/.venv
 COPY --from=builder --chown=stockpulse:stockpulse /app/src /app/src
 
+RUN mkdir -p /app/.data && chown stockpulse:stockpulse /app/.data
+
 USER stockpulse
 
 ENV PATH="/app/.venv/bin:$PATH" \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    TZ=Asia/Taipei
 
 ENTRYPOINT ["stockcli"]
+CMD ["serve"]

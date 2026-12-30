@@ -58,6 +58,9 @@ class AppSettings(BaseSettings):
     fugle_rest_rpm: int = Field(default=50, ge=1, le=60)
     fugle_ws_max_symbols: int = Field(default=5, ge=1, le=5)
 
+    pre_market_lead_minutes: int = Field(default=10, ge=0, le=120)
+    post_close_grace_minutes: int = Field(default=1, ge=0, le=30)
+
     @field_validator("account_equity", "broker_fee_discount")
     @classmethod
     def _must_be_finite(cls, value: Decimal) -> Decimal:

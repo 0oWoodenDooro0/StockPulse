@@ -91,3 +91,7 @@ _Avoid_: Big trend day, 5% move day
 **Intraday Trade Journal**:
 The local SQLite ledger recording daily session resets, state-machine events, simulated or executed trades, realized PnL, and backtest performance metrics.
 _Avoid_: Portfolio file, prediction log
+
+**Trading-Day Supervisor**:
+The calendar-aware session lifecycle coordinator that activates before `XTAI` regular market open, enforces the `13:15` flatten window and post-close cutoff, emits lifecycle notifications, and idles across non-trading days.
+_Avoid_: Cron job, polling daemon

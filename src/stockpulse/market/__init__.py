@@ -5,6 +5,7 @@ from stockpulse.market.calendar import (
     REGULAR_OPEN_TIME,
     TAIPEI_TZ,
     SessionPhase,
+    SessionWindow,
     TWSessionCalendar,
 )
 from stockpulse.market.fugle import (
@@ -45,6 +46,7 @@ __all__ = [
     "REGULAR_OPEN_TIME",
     "SESSION_MARKER_SERIAL",
     "SessionPhase",
+    "SessionWindow",
     "TAIPEI_TZ",
     "TWSessionCalendar",
     "TickerMeta",

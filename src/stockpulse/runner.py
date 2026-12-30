@@ -96,6 +96,102 @@ class _OpenLiveTrade:
     cost_adjusted_be: Decimal | None
 
 
+@dataclass
+class WatchBootstrapResult:
+    """Per-session bootstrap output shared by ``run_watch`` and ``TradingDaySupervisor``."""
+
+    engines: dict[str, SymbolAuctionEngine]
+    meta_by_symbol: dict[str, TickerMeta]
+    last_prices: dict[str, Decimal]
+    rows: list[SymbolScanRow]
+
+
+def bootstrap_watch_session(
+    validated_symbols: Sequence[str],
+    *,
+    session_date: date,
+    settings: AppSettings,
+    rest_client: _RestClientProtocol,
+    calendar: TWSessionCalendar,
+) -> WatchBootstrapResult:
+    """Bootstrap prior volume profiles and intraday history for live watching."""
+    prev_day = calendar.previous_trading_day(session_date)
+    engines: dict[str, SymbolAuctionEngine] = {}
+    meta_by_symbol: dict[str, TickerMeta] = {}
+    last_prices: dict[str, Decimal] = {}
+    rows: list[SymbolScanRow] = []
+
+    for sym in validated_symbols:
+        try:
+            meta = rest_client.fetch_ticker_meta(sym)
+            prior_profile, prior_pocs = _load_prior_profile_and_pocs(
+                rest_client,
+                calendar,
+                sym,
+                prev_day,
+                include_lookback_pocs=True,
+            )
+            if prior_profile is None:
+                logger.warning(
+                    "status=DEGRADED watch_bootstrap symbol=%s cause=missing_prior_volume_profile",
+                    sym,
+                )
+                rows.append(
+                    SymbolScanRow(
+                        symbol=sym,
+                        name=meta.name,
+                        can_day_trade=meta.can_day_trade,
+                        degraded_reason="missing_prior_volume_profile",
+                    )
+                )
+                continue
+            bars_5m = rest_client.fetch_intraday_candles(sym, timeframe=5)
+            bars_1m = rest_client.fetch_intraday_candles(sym, timeframe=1)
+            trades = rest_client.fetch_intraday_trades(sym)
+            engine = SymbolAuctionEngine(
+                sym,
+                prior_profile,
+                prior_pocs=prior_pocs,
+                allow_short=settings.allow_short,
+                can_day_trade=meta.can_day_trade,
+                orderflow_mode=OrderflowMode.TICK_AGGRESSOR,
+            )
+            last_price = _replay_chronologically(engine, bars_5m, bars_1m, trades, session_date)
+            meta_by_symbol[sym] = meta
+            engines[sym] = engine
+            if last_price is not None:
+                last_prices[sym] = last_price
+            rows.append(
+                SymbolScanRow(
+                    symbol=sym,
+                    name=meta.name,
+                    can_day_trade=meta.can_day_trade,
+                    prior_val=prior_profile.val,
+                    prior_poc=prior_profile.poc,
+                    prior_vah=prior_profile.vah,
+                    last_price=last_price,
+                    state=engine.state.value,
+                    active_lvns=list(engine.active_lvns),
+                    cvd=engine.current_cvd,
+                    orderflow_mode=OrderflowMode.TICK_AGGRESSOR,
+                )
+            )
+        except Exception as exc:
+            logger.warning(
+                "status=DEGRADED watch_bootstrap symbol=%s cause=%s",
+                sym,
+                type(exc).__name__,
+            )
+            rows.append(SymbolScanRow(symbol=sym, degraded_reason=type(exc).__name__))
+
+    return WatchBootstrapResult(
+        engines=engines,
+        meta_by_symbol=meta_by_symbol,
+        last_prices=last_prices,
+        rows=rows,
+    )
+
+
 def _lookback_start(calendar: TWSessionCalendar, prev_day: date) -> date:
     cursor = prev_day
     for _ in range(_PRIOR_POC_LOOKBACK_DAYS - 1):
@@ -392,6 +488,73 @@ def _process_live_events(
     return halted_notified
 
 
+def _process_live_trade_step(
+    trade: TradePrint,
+    *,
+    aggregator: LocalBarAggregator,
+    meta_by_symbol: dict[str, TickerMeta],
+    engines: dict[str, SymbolAuctionEngine],
+    open_trades: dict[str, _OpenLiveTrade],
+    emitted_events: list[SignalEvent],
+    risk_engine: IntradayRiskEngine,
+    journal: IntradayJournal,
+    notifier: DiscordNotifier,
+    settings: AppSettings,
+    dry_run: bool,
+    aggressive_profit_roll: bool,
+    halted_notified: bool,
+) -> bool:
+    """Ingest one live trade print into aggregator + engine and dispatch resulting events."""
+    engine = engines.get(trade.symbol)
+    if engine is None:
+        return halted_notified
+
+    completed_bars = sorted(
+        aggregator.ingest(trade),
+        key=lambda b: (
+            b.timestamp + timedelta(minutes=b.timeframe_minutes),
+            b.timeframe_minutes,
+        ),
+    )
+    for bar in completed_bars:
+        bar_events = (
+            engine.on_1m_bar(bar) if bar.timeframe_minutes == 1 else engine.on_5m_bar(bar)
+        )
+        if bar_events:
+            halted_notified = _process_live_events(
+                bar_events,
+                meta_by_symbol=meta_by_symbol,
+                engines=engines,
+                open_trades=open_trades,
+                emitted_events=emitted_events,
+                risk_engine=risk_engine,
+                journal=journal,
+                notifier=notifier,
+                settings=settings,
+                dry_run=dry_run,
+                aggressive_profit_roll=aggressive_profit_roll,
+                halted_notified=halted_notified,
+            )
+
+    trade_events = engine.on_trade(trade)
+    if trade_events:
+        halted_notified = _process_live_events(
+            trade_events,
+            meta_by_symbol=meta_by_symbol,
+            engines=engines,
+            open_trades=open_trades,
+            emitted_events=emitted_events,
+            risk_engine=risk_engine,
+            journal=journal,
+            notifier=notifier,
+            settings=settings,
+            dry_run=dry_run,
+            aggressive_profit_roll=aggressive_profit_roll,
+            halted_notified=halted_notified,
+        )
+    return halted_notified
+
+
 async def run_watch(
     symbols: Sequence[str],
     *,
@@ -415,46 +578,15 @@ async def run_watch(
         )
 
     session_date = risk_engine.state.trade_date
-    prev_day = calendar.previous_trading_day(session_date)
-
-    engines: dict[str, SymbolAuctionEngine] = {}
-    meta_by_symbol: dict[str, TickerMeta] = {}
-    for sym in validated:
-        try:
-            meta = rest_client.fetch_ticker_meta(sym)
-            prior_profile, prior_pocs = _load_prior_profile_and_pocs(
-                rest_client,
-                calendar,
-                sym,
-                prev_day,
-                include_lookback_pocs=True,
-            )
-            if prior_profile is None:
-                logger.warning(
-                    "status=DEGRADED watch_bootstrap symbol=%s cause=missing_prior_volume_profile",
-                    sym,
-                )
-                continue
-            bars_5m = rest_client.fetch_intraday_candles(sym, timeframe=5)
-            bars_1m = rest_client.fetch_intraday_candles(sym, timeframe=1)
-            trades = rest_client.fetch_intraday_trades(sym)
-            engine = SymbolAuctionEngine(
-                sym,
-                prior_profile,
-                prior_pocs=prior_pocs,
-                allow_short=settings.allow_short,
-                can_day_trade=meta.can_day_trade,
-                orderflow_mode=OrderflowMode.TICK_AGGRESSOR,
-            )
-            _replay_chronologically(engine, bars_5m, bars_1m, trades, session_date)
-            meta_by_symbol[sym] = meta
-            engines[sym] = engine
-        except Exception as exc:
-            logger.warning(
-                "status=DEGRADED watch_bootstrap symbol=%s cause=%s",
-                sym,
-                type(exc).__name__,
-            )
+    bootstrapped = bootstrap_watch_session(
+        validated,
+        session_date=session_date,
+        settings=settings,
+        rest_client=rest_client,
+        calendar=calendar,
+    )
+    engines = bootstrapped.engines
+    meta_by_symbol = bootstrapped.meta_by_symbol
 
     if not engines:
         logger.warning("status=DEGRADED watch cause=no_symbols_bootstrapped")
@@ -477,49 +609,21 @@ async def run_watch(
             journal.upsert_daily_session(risk_engine.state)
             halted_notified = False
 
-        completed_bars = sorted(
-            aggregator.ingest(trade),
-            key=lambda b: (
-                b.timestamp + timedelta(minutes=b.timeframe_minutes),
-                b.timeframe_minutes,
-            ),
+        halted_notified = _process_live_trade_step(
+            trade,
+            aggregator=aggregator,
+            meta_by_symbol=meta_by_symbol,
+            engines=engines,
+            open_trades=open_trades,
+            emitted_events=emitted_events,
+            risk_engine=risk_engine,
+            journal=journal,
+            notifier=notifier,
+            settings=settings,
+            dry_run=dry_run,
+            aggressive_profit_roll=aggressive_profit_roll,
+            halted_notified=halted_notified,
         )
-        for bar in completed_bars:
-            bar_events = (
-                engine.on_1m_bar(bar) if bar.timeframe_minutes == 1 else engine.on_5m_bar(bar)
-            )
-            if bar_events:
-                halted_notified = _process_live_events(
-                    bar_events,
-                    meta_by_symbol=meta_by_symbol,
-                    engines=engines,
-                    open_trades=open_trades,
-                    emitted_events=emitted_events,
-                    risk_engine=risk_engine,
-                    journal=journal,
-                    notifier=notifier,
-                    settings=settings,
-                    dry_run=dry_run,
-                    aggressive_profit_roll=aggressive_profit_roll,
-                    halted_notified=halted_notified,
-                )
-
-        trade_events = engine.on_trade(trade)
-        if trade_events:
-            halted_notified = _process_live_events(
-                trade_events,
-                meta_by_symbol=meta_by_symbol,
-                engines=engines,
-                open_trades=open_trades,
-                emitted_events=emitted_events,
-                risk_engine=risk_engine,
-                journal=journal,
-                notifier=notifier,
-                settings=settings,
-                dry_run=dry_run,
-                aggressive_profit_roll=aggressive_profit_roll,
-                halted_notified=halted_notified,
-            )
 
         if max_events is not None and len(emitted_events) >= max_events:
             break

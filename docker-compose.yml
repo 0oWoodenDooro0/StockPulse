@@ -1,0 +1,16 @@
+services:
+  stockpulse:
+    build: .
+    container_name: stockpulse
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      TZ: Asia/Taipei
+      STOCKPULSE_DATA_DIR: /app/.data
+    volumes:
+      - stockpulse_data:/app/.data
+    stop_grace_period: 30s
+
+volumes:
+  stockpulse_data:
