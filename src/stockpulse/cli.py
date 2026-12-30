@@ -41,6 +41,9 @@ def _configure_logging() -> None:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
+    # Prevent httpx/httpcore INFO logs from emitting raw Discord webhook URLs/tokens.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
 def _resolve_symbols(raw_symbols: list[str] | None, settings: AppSettings) -> list[str]:

@@ -9,8 +9,8 @@ if [ -z "$staged" ]; then
   exit 0
 fi
 
-# 1. Block personal config / secret files from ever being committed.
-blocked=$(printf '%s\n' "$staged" | grep -E '(^|/)\.env(\..+)?$|^config/(portfolio|watchlist|risk)\.yaml$' || true)
+# 1. Block personal config / secret files from ever being committed (allow .env.example).
+blocked=$(printf '%s\n' "$staged" | grep -E '(^|/)\.env(\..+)?$|^config/.*\.ya?ml$' | grep -vE '(^|/)\.env\.example$' || true)
 if [ -n "$blocked" ]; then
   echo "ERROR: pre-commit blocked sensitive/personal file(s):" >&2
   printf '  - %s\n' $blocked >&2

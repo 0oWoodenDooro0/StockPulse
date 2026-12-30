@@ -1286,3 +1286,35 @@ def test_cli_has_no_legacy_references() -> None:
     assert re.search(r"\bUS\b", cli_source) is None
 
 
+def test_configure_logging_silences_httpx_webhook_secret_info_logs(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from stockpulse.cli import _configure_logging
+
+    secret = "SuperSecretHttpxLeakToken999"
+    url = f"https://discord.com/api/webhooks/123456/{secret}"
+    httpx_logger = logging.getLogger("httpx")
+    httpcore_logger = logging.getLogger("httpcore")
+    prev_httpx_level = httpx_logger.level
+    prev_httpcore_level = httpcore_logger.level
+    try:
+        httpx_logger.setLevel(logging.NOTSET)
+        httpcore_logger.setLevel(logging.NOTSET)
+        _configure_logging()
+
+        assert httpx_logger.level >= logging.WARNING
+        assert httpcore_logger.level >= logging.WARNING
+
+        notifier = DiscordNotifier(
+            url,
+            transport=httpx.MockTransport(lambda _req: httpx.Response(204)),
+        )
+        with caplog.at_level(logging.INFO):
+            assert notifier.send_payload({"embeds": []}) is True
+
+        assert all(secret not in rec.getMessage() for rec in caplog.records)
+    finally:
+        httpx_logger.setLevel(prev_httpx_level)
+        httpcore_logger.setLevel(prev_httpcore_level)
+
+
