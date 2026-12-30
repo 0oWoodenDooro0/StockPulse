@@ -31,12 +31,28 @@ from stockpulse.market import (
 class TestAppSettings:
     def test_no_yaml_config_files_exist(self) -> None:
         repo_root = Path(__file__).resolve().parents[1]
+        allowed_infra_yaml = {repo_root / "docker-compose.yml"}
         yaml_files = [
             p
             for p in repo_root.rglob("*.y*ml")
-            if ".github" not in p.parts and ".venv" not in p.parts
+            if ".github" not in p.parts
+            and ".venv" not in p.parts
+            and p not in allowed_infra_yaml
         ]
         assert yaml_files == []
+
+    def test_deployment_configs_target_trading_day_supervisor(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        dockerfile = (repo_root / "Dockerfile").read_text(encoding="utf-8")
+        compose = (repo_root / "docker-compose.yml").read_text(encoding="utf-8")
+        unit = (
+            repo_root / "deploy" / "systemd" / "stockpulse-tw-watch.service"
+        ).read_text(encoding="utf-8")
+        assert 'ENTRYPOINT ["stockcli"]' in dockerfile
+        assert 'CMD ["serve"]' in dockerfile
+        assert "restart: unless-stopped" in compose
+        assert "Asia/Taipei" in compose
+        assert "stockcli serve" in unit
 
     def test_env_example_keys_match_app_settings(self) -> None:
         repo_root = Path(__file__).resolve().parents[1]
@@ -60,6 +76,8 @@ class TestAppSettings:
         assert cfg.account_equity == Decimal("2500000")
         assert cfg.fugle_ws_max_symbols == 5
         assert cfg.fugle_rest_rpm == 50
+        assert cfg.pre_market_lead_minutes == 10
+        assert cfg.post_close_grace_minutes == 1
 
     @pytest.mark.parametrize("bad", ["", "   ", "2330!", "23 30"])
     def test_normalize_tw_symbol_rejects_invalid(self, bad: str) -> None:
@@ -77,6 +95,10 @@ class TestAppSettings:
             ("fugle_rest_rpm", 61),
             ("fugle_ws_max_symbols", 0),
             ("fugle_ws_max_symbols", 6),
+            ("pre_market_lead_minutes", -1),
+            ("pre_market_lead_minutes", 121),
+            ("post_close_grace_minutes", -1),
+            ("post_close_grace_minutes", 31),
         ],
     )
     def test_settings_rejects_out_of_bounds(self, field: str, value: object) -> None:
@@ -210,6 +232,42 @@ class TestTWSessionCalendar:
             cal.session_phase(datetime(2025, 1, 5, 10, 0, 0, tzinfo=TAIPEI_TZ))
             is SessionPhase.CLOSED
         )
+
+    def test_session_window_and_next_session_window(self) -> None:
+        cal = TWSessionCalendar()
+        # 2025-01-06 is Monday (trading day); 2025-01-05 is Sunday (weekend)
+        win = cal.session_window(
+            date(2025, 1, 6),
+            pre_market_lead_minutes=10,
+            post_close_grace_minutes=1,
+        )
+        assert win.trade_date == date(2025, 1, 6)
+        assert win.pre_market_start == datetime(2025, 1, 6, 8, 50, tzinfo=TAIPEI_TZ)
+        assert win.market_open == datetime(2025, 1, 6, 9, 0, tzinfo=TAIPEI_TZ)
+        assert win.eod_flatten_at == datetime(2025, 1, 6, 13, 15, tzinfo=TAIPEI_TZ)
+        assert win.market_close == datetime(2025, 1, 6, 13, 30, tzinfo=TAIPEI_TZ)
+        assert win.session_end == datetime(2025, 1, 6, 13, 31, tzinfo=TAIPEI_TZ)
+
+        # Before pre-market on trading day -> same day's window
+        w_pre = cal.next_session_window(datetime(2025, 1, 6, 7, 30, tzinfo=TAIPEI_TZ))
+        assert w_pre == win
+
+        # Mid-session on trading day -> still same day's window
+        w_mid = cal.next_session_window(datetime(2025, 1, 6, 10, 15, tzinfo=TAIPEI_TZ))
+        assert w_mid == win
+
+        # At or after session_end -> advances to next trading day (2025-01-07)
+        w_after = cal.next_session_window(datetime(2025, 1, 6, 13, 31, tzinfo=TAIPEI_TZ))
+        assert w_after.trade_date == date(2025, 1, 7)
+        assert w_after.pre_market_start == datetime(2025, 1, 7, 8, 50, tzinfo=TAIPEI_TZ)
+
+        # On Sunday -> advances to Monday 2025-01-06
+        w_sun = cal.next_session_window(datetime(2025, 1, 5, 10, 0, tzinfo=TAIPEI_TZ))
+        assert w_sun == win
+
+        # Non-trading day rejected by session_window
+        with pytest.raises(ValueError, match="not an XTAI trading day"):
+            cal.session_window(date(2025, 1, 5))
 
 
 class TestDomainModels:

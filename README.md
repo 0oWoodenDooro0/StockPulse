@@ -21,6 +21,8 @@ STOCKPULSE_ALLOW_SHORT=true
 STOCKPULSE_ALLOW_ODD_LOT=false
 STOCKPULSE_FUGLE_REST_RPM=50
 STOCKPULSE_FUGLE_WS_MAX_SYMBOLS=5
+STOCKPULSE_PRE_MARKET_LEAD_MINUTES=10
+STOCKPULSE_POST_CLOSE_GRACE_MINUTES=1
 ```
 
 ## Fugle Free API 限制
@@ -34,13 +36,18 @@ STOCKPULSE_FUGLE_WS_MAX_SYMBOLS=5
 ```bash
 uv sync
 
-# 檢視台股交易日曆與盤中時段 (Asia/Taipei)
+# 檢視台股交易日曆、盤中時段與下次自動啟動時間 (Asia/Taipei)
 uv run stockcli market status
+
+# 常駐交易日自動排程與完整生命週期通知（自動跳過休市日，08:50 盤前就緒 -> 13:15 強平 -> 13:31 盤後摘要）
+uv run stockcli serve
+# 單一交易日執行模式（休市日或收盤後立即安全退出，適合外部 timer）
+uv run stockcli serve --once --dry-run
 
 # 透過節流 REST 掃描自選股狀態（可搭配 --notify / --dry-run）
 uv run stockcli scan 2330 2317 2454 --dry-run --notify
 
-# 即時 WebSocket trades 監控（硬上限 <= 5 檔，支援 --dry-run 與 --aggressive-profit-roll）
+# 即時 WebSocket trades 監控（單次直連，硬上限 <= 5 檔，支援 --dry-run 與 --aggressive-profit-roll）
 uv run stockcli watch 2330 2317 2454 2308 2382 --dry-run
 
 # 零前視偏差歷史回測（明確標示 Orderflow Mode: BAR_PROXY，可選 --record 寫入 SQLite）
@@ -53,7 +60,8 @@ uv run stockcli journal --mode BACKTEST
 
 ## 部署與驗證
 
-- **systemd 服務**：參考 [deploy/systemd/stockpulse-tw-watch.service](deploy/systemd/stockpulse-tw-watch.service)，將 `.env` 與 `.venv` 置於 `/opt/stockpulse` 後以 systemd 啟動。
+- **Docker Compose（推薦 24/7 常駐）**：複製 `.env.example` 為 `.env` 並填入 API Key 與 Discord Webhook URL 後，執行 `docker compose up -d --build`（容器預設啟動 `stockcli serve` 並掛載 `.data` SQLite 卷）。
+- **systemd 服務**：參考 [deploy/systemd/stockpulse-tw-watch.service](deploy/systemd/stockpulse-tw-watch.service)，將 `.env` 與 `.venv` 置於 `/opt/stockpulse` 後以 systemd 啟動 `stockcli serve`。
 - **靜態檢查與測試**：
 
 ```bash

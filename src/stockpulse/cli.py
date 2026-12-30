@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+import signal
 from datetime import date, datetime
 from decimal import Decimal
 
@@ -17,6 +19,7 @@ from stockpulse.market.fugle import FugleRestClient, FugleStreamClient
 from stockpulse.notify import DiscordNotifier
 from stockpulse.risk.engine import IntradayRiskEngine
 from stockpulse.runner import run_scan, run_watch
+from stockpulse.scheduler import run_serve
 
 app = typer.Typer(
     name="stockcli",
@@ -66,12 +69,18 @@ def _parse_iso_date(label: str, raw: str) -> date:
 @market_app.command("status")
 def market_status() -> None:
     """Display current XTAI trading date, session phase, and previous trading day."""
+    settings = AppSettings()
     calendar = TWSessionCalendar()
     now_tw = datetime.now(TAIPEI_TZ)
     today = now_tw.date()
     is_trading = calendar.is_trading_day(today)
     phase = calendar.session_phase(now_tw)
     prev_day = calendar.previous_trading_day(today)
+    next_win = calendar.next_session_window(
+        now_tw,
+        pre_market_lead_minutes=settings.pre_market_lead_minutes,
+        post_close_grace_minutes=settings.post_close_grace_minutes,
+    )
 
     table = Table(title="XTAI Market Status (Asia/Taipei)")
     table.add_column("Field", style="cyan")
@@ -81,6 +90,10 @@ def market_status() -> None:
     table.add_row("Is Trading Day", "YES" if is_trading else "NO")
     table.add_row("Session Phase", phase.value)
     table.add_row("Previous Trading Day", prev_day.isoformat())
+    table.add_row(
+        "Next Session Start",
+        next_win.pre_market_start.strftime("%Y-%m-%d %H:%M:%S %Z"),
+    )
     console.print(table)
 
 
@@ -236,6 +249,93 @@ def watch(
         )
 
     console.print(f"Watch finished. Signals emitted: {len(events)}")
+
+
+@app.command("serve")
+def serve(
+    symbols: list[str] | None = typer.Argument(
+        default=None,
+        help="TW tickers to monitor on trading days (max 5 on Free Tier).",
+    ),
+    once: bool = typer.Option(
+        False,
+        "--once",
+        help="Run at most today's trading session and exit cleanly on non-trading days or close.",
+    ),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Skip outbound Discord HTTP posts."),
+    aggressive_profit_roll: bool = typer.Option(
+        False,
+        "--aggressive-profit-roll",
+        help="Cap post-profit risk using realized intraday profit (worst-case daily PnL >= 0).",
+    ),
+) -> None:
+    """Auto-start on XTAI trading days, supervise intraday stream, and emit lifecycle alerts."""
+    _configure_logging()
+    settings = AppSettings()
+    try:
+        target_symbols = _resolve_symbols(symbols, settings)
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if not target_symbols:
+        typer.echo("Error: At least one Taiwan symbol is required.", err=True)
+        raise typer.Exit(code=1)
+    if len(target_symbols) > settings.fugle_ws_max_symbols:
+        typer.echo(
+            f"Error: Fugle Free Tier allows at most {settings.fugle_ws_max_symbols} "
+            f"streamed symbols on the trades channel, got {len(target_symbols)}.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    _require_api_key(settings)
+
+    if not settings.discord_webhook_url.strip() and not dry_run:
+        logging.getLogger(__name__).warning(
+            "STOCKPULSE_DISCORD_WEBHOOK_URL is not set; notifications will be skipped."
+        )
+
+    calendar = TWSessionCalendar()
+    journal_path = settings.data_dir / "journal.db"
+    cache_dir = settings.data_dir / "cache"
+    notifier = DiscordNotifier(settings.discord_webhook_url)
+
+    async def _run_with_signals() -> list[object]:
+        stop_event = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with contextlib.suppress(NotImplementedError, RuntimeError):
+                loop.add_signal_handler(sig, stop_event.set)
+        with (
+            IntradayJournal(journal_path) as journal,
+            FugleRestClient(
+                settings.fugle_api_key,
+                rpm=settings.fugle_rest_rpm,
+                cache_dir=cache_dir,
+            ) as rest_client,
+        ):
+            stream_client = FugleStreamClient(
+                settings.fugle_api_key,
+                max_symbols=settings.fugle_ws_max_symbols,
+            )
+            return list(
+                await run_serve(
+                    target_symbols,
+                    settings=settings,
+                    rest_client=rest_client,
+                    stream_client=stream_client,
+                    calendar=calendar,
+                    journal=journal,
+                    notifier=notifier,
+                    once=once,
+                    dry_run=dry_run,
+                    aggressive_profit_roll=aggressive_profit_roll,
+                    stop_event=stop_event,
+                )
+            )
+
+    summaries = asyncio.run(_run_with_signals())
+    console.print(f"Serve finished. Sessions supervised: {len(summaries)}")
 
 
 @app.command("backtest")

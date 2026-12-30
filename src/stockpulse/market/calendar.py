@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from enum import StrEnum
 from zoneinfo import ZoneInfo
@@ -21,6 +22,18 @@ class SessionPhase(StrEnum):
     EOD_FLATTEN_WINDOW = "EOD_FLATTEN_WINDOW"
     CLOSING_AUCTION = "CLOSING_AUCTION"
     CLOSED = "CLOSED"
+
+
+@dataclass(frozen=True)
+class SessionWindow:
+    """Resolved Asia/Taipei timestamps for one XTAI trading session lifecycle."""
+
+    trade_date: date
+    pre_market_start: datetime
+    market_open: datetime
+    eod_flatten_at: datetime
+    market_close: datetime
+    session_end: datetime
 
 
 class TWSessionCalendar:
@@ -64,3 +77,53 @@ class TWSessionCalendar:
         while not self.is_trading_day(cursor):
             cursor += timedelta(days=1)
         return cursor
+
+    def session_window(
+        self,
+        day: date,
+        *,
+        pre_market_lead_minutes: int = 10,
+        post_close_grace_minutes: int = 1,
+    ) -> SessionWindow:
+        """Build the Asia/Taipei session lifecycle timestamps for an XTAI trading day."""
+        if not self.is_trading_day(day):
+            raise ValueError(f"{day.isoformat()} is not an XTAI trading day")
+        if pre_market_lead_minutes < 0 or post_close_grace_minutes < 0:
+            raise ValueError("Lead and grace minutes must be non-negative")
+
+        market_open = datetime.combine(day, REGULAR_OPEN_TIME, tzinfo=TAIPEI_TZ)
+        eod_flatten_at = datetime.combine(day, EOD_FLATTEN_TIME, tzinfo=TAIPEI_TZ)
+        market_close = datetime.combine(day, REGULAR_CLOSE_TIME, tzinfo=TAIPEI_TZ)
+        return SessionWindow(
+            trade_date=day,
+            pre_market_start=market_open - timedelta(minutes=pre_market_lead_minutes),
+            market_open=market_open,
+            eod_flatten_at=eod_flatten_at,
+            market_close=market_close,
+            session_end=market_close + timedelta(minutes=post_close_grace_minutes),
+        )
+
+    def next_session_window(
+        self,
+        ts: datetime,
+        *,
+        pre_market_lead_minutes: int = 10,
+        post_close_grace_minutes: int = 1,
+    ) -> SessionWindow:
+        """Return the current active/upcoming session window for ``ts`` in Asia/Taipei."""
+        local_ts = ts.replace(tzinfo=TAIPEI_TZ) if ts.tzinfo is None else ts.astimezone(TAIPEI_TZ)
+        today = local_ts.date()
+        if self.is_trading_day(today):
+            today_window = self.session_window(
+                today,
+                pre_market_lead_minutes=pre_market_lead_minutes,
+                post_close_grace_minutes=post_close_grace_minutes,
+            )
+            if local_ts < today_window.session_end:
+                return today_window
+        next_day = self.next_trading_day(today)
+        return self.session_window(
+            next_day,
+            pre_market_lead_minutes=pre_market_lead_minutes,
+            post_close_grace_minutes=post_close_grace_minutes,
+        )
