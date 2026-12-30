@@ -679,3 +679,116 @@ class TestLocalBarAggregator:
         emitted = agg.ingest(_trade(base, 500, size=1))
         # 09:34 -> no 5m rollover yet, but 1m bucket only closes on 09:35 print
         assert emitted == []
+
+    def test_15m_and_60m_align_to_tw_session_open_and_roll_across_days(self) -> None:
+        from stockpulse.market.fugle import LocalBarAggregator
+
+        agg = LocalBarAggregator(timeframes=(15, 60))
+        day1 = date(2025, 1, 6)
+        day2 = date(2025, 1, 7)
+
+        emitted: list[CandleBar] = []
+        # Feed representative prints across the entire 09:00-13:29 TW session.
+        for h, m in [
+            (9, 0),
+            (9, 14),
+            (9, 15),
+            (9, 30),
+            (9, 45),
+            (10, 0),
+            (11, 0),
+            (12, 0),
+            (13, 0),
+            (13, 15),
+            (13, 29),
+        ]:
+            ts = datetime(day1.year, day1.month, day1.day, h, m, tzinfo=TAIPEI_TZ)
+            emitted.extend(agg.ingest(_trade(ts, 500 + m, size=2)))
+
+        # Next trading day 09:00 print closes day 1's final 15m (13:15) and 60m (13:00) buckets.
+        next_open = datetime(day2.year, day2.month, day2.day, 9, 0, tzinfo=TAIPEI_TZ)
+        emitted.extend(agg.ingest(_trade(next_open, 510)))
+
+        bars_60 = [b for b in emitted if b.timeframe_minutes == 60]
+        bars_15 = [b for b in emitted if b.timeframe_minutes == 15]
+        assert [b.timestamp for b in bars_60] == [
+            datetime(2025, 1, 6, h, 0, tzinfo=TAIPEI_TZ) for h in (9, 10, 11, 12, 13)
+        ]
+        assert [b.timestamp for b in bars_15] == [
+            datetime(2025, 1, 6, 9, 0, tzinfo=TAIPEI_TZ),
+            datetime(2025, 1, 6, 9, 15, tzinfo=TAIPEI_TZ),
+            datetime(2025, 1, 6, 9, 30, tzinfo=TAIPEI_TZ),
+            datetime(2025, 1, 6, 9, 45, tzinfo=TAIPEI_TZ),
+            datetime(2025, 1, 6, 10, 0, tzinfo=TAIPEI_TZ),
+            datetime(2025, 1, 6, 11, 0, tzinfo=TAIPEI_TZ),
+            datetime(2025, 1, 6, 12, 0, tzinfo=TAIPEI_TZ),
+            datetime(2025, 1, 6, 13, 0, tzinfo=TAIPEI_TZ),
+            datetime(2025, 1, 6, 13, 15, tzinfo=TAIPEI_TZ),
+        ]
+        assert bars_60[0].volume == 10  # five prints in 09:00..09:45, size=2 each
+        assert bars_15[-1].volume == 4  # 13:15 and 13:29 prints, size=2 each
+
+    @pytest.mark.parametrize("timeframe", [15, 60])
+    def test_rest_client_fetches_15m_and_60m_candles(self, timeframe: int) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert request.url.params["timeframe"] == str(timeframe)
+            return _json_response(
+                {
+                    "data": [
+                        {
+                            "date": "2025-01-06T09:00:00+08:00",
+                            "open": 100,
+                            "high": 102,
+                            "low": 99,
+                            "close": 101,
+                            "volume": 500,
+                        }
+                    ]
+                }
+            )
+
+        client = _rest_client(handler)
+        hist = client.fetch_historical_candles(
+            "2330", date(2025, 1, 6), date(2025, 1, 6), timeframe=timeframe
+        )
+        intra = client.fetch_intraday_candles("2330", timeframe=timeframe)
+        assert len(hist) == 1 and hist[0].timeframe_minutes == timeframe
+        assert len(intra) == 1 and intra[0].timeframe_minutes == timeframe
+
+
+class TestTWSessionCalendarPreviousN:
+    def test_returns_strictly_prior_trading_days_ascending(self) -> None:
+        from stockpulse.market.calendar import TWSessionCalendar
+
+        cal = TWSessionCalendar()
+        # 2025-01-06 is Monday; prior 5 XTAI trading days skip weekend (2025-01-04/05)
+        # and New Year's Day (2025-01-01).
+        result = cal.previous_n_trading_days(date(2025, 1, 6), 5)
+        assert result == [
+            date(2024, 12, 27),
+            date(2024, 12, 30),
+            date(2024, 12, 31),
+            date(2025, 1, 2),
+            date(2025, 1, 3),
+        ]
+        assert all(d < date(2025, 1, 6) for d in result)
+
+    def test_works_when_ref_date_is_weekend(self) -> None:
+        from stockpulse.market.calendar import TWSessionCalendar
+
+        cal = TWSessionCalendar()
+        # 2025-01-05 is Sunday -> strictly prior 3 trading days end on Friday 2025-01-03
+        result = cal.previous_n_trading_days(date(2025, 1, 5), 3)
+        assert result == [
+            date(2024, 12, 31),
+            date(2025, 1, 2),
+            date(2025, 1, 3),
+        ]
+
+    @pytest.mark.parametrize("bad_n", [0, -1, -5])
+    def test_rejects_non_positive_n(self, bad_n: int) -> None:
+        from stockpulse.market.calendar import TWSessionCalendar
+
+        cal = TWSessionCalendar()
+        with pytest.raises(ValueError):
+            cal.previous_n_trading_days(date(2025, 1, 6), bad_n)
