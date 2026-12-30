@@ -594,6 +594,73 @@ def test_journal_persists_open_notional_and_migrates_legacy_daily_sessions(tmp_p
         assert blocked.reject_reason == "INSUFFICIENT_CASH_FOR_MIN_UNIT"
 
 
+def test_journal_roundtrips_every_field_of_risk_state_models(tmp_path: Path) -> None:
+    """Guardrail: every Pydantic field on persisted risk state models must survive SQLite reload."""
+    from stockpulse.risk.swing import OpenSwingPosition, PortfolioRiskState
+
+    db_path = tmp_path / "parity.db"
+    day = date(2026, 12, 30)
+
+    # Construct non-default values for EVERY field on DailySessionRiskState.
+    daily_values: dict[str, object] = {
+        "trade_date": day,
+        "starting_equity": Decimal("123456"),
+        "realized_pnl": Decimal("-789"),
+        "open_risk_by_symbol": {"2303": Decimal("512")},
+        "open_notional_by_symbol": {"2303": Decimal("84834")},
+        "trades_closed": 3,
+        "halted": True,
+        "halt_reason": "DAILY_LOSS_HALT",
+        "base_risk_pct": Decimal("0.015"),
+        "daily_max_loss_pct": Decimal("0.025"),
+    }
+    assert set(daily_values) == set(DailySessionRiskState.model_fields), (
+        "New field added to DailySessionRiskState — add SQLite persistence and update this test!"
+    )
+    daily_state = DailySessionRiskState(**daily_values)
+
+    # Construct non-default values for EVERY field on PortfolioRiskState.
+    swing_pos = OpenSwingPosition(
+        symbol="2303",
+        entry_date=date(2026, 12, 29),
+        entry_price=Decimal("84.8"),
+        stop_price=Decimal("83.0"),
+        shares=500,
+        cost_basis=Decimal("42417"),
+        risk_amount=Decimal("980"),
+        t0_stop_breached=True,
+        target_price=Decimal("88.0"),
+    )
+    portfolio_values: dict[str, object] = {
+        "starting_equity": Decimal("150000"),
+        "equity": Decimal("141000"),
+        "high_water_mark": Decimal("155000"),
+        "realized_pnl": Decimal("-9000"),
+        "open_positions": {"2303": swing_pos},
+        "trades_closed": 4,
+        "halted": True,
+        "halt_reason": "PORTFOLIO_DRAWDOWN_HALT",
+        "risk_pct": Decimal("0.012"),
+        "max_positions": 2,
+        "max_drawdown_pct": Decimal("0.05"),
+    }
+    assert set(portfolio_values) == set(PortfolioRiskState.model_fields), (
+        "New field added to PortfolioRiskState — add SQLite persistence and update this test!"
+    )
+    portfolio_state = PortfolioRiskState(**portfolio_values)
+
+    with IntradayJournal(db_path) as journal:
+        journal.upsert_daily_session(daily_state)
+        journal.upsert_open_position(swing_pos, source="MANUAL")
+        journal.upsert_portfolio_state(portfolio_state, mode="swing")
+
+    with IntradayJournal(db_path) as reopened:
+        loaded_daily = reopened.get_daily_session(day)
+        assert loaded_daily == daily_state
+        loaded_portfolio = reopened.get_portfolio_state(mode="swing")
+        assert loaded_portfolio == portfolio_state
+
+
 def test_journal_session_and_signal_events_roundtrip(tmp_path: Path) -> None:
     db_path = tmp_path / "data" / "journal.db"
     tz = ZoneInfo("Asia/Taipei")
