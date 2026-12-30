@@ -64,6 +64,21 @@ _EVENT_META: dict[SignalEventType, tuple[str, int, str]] = {
         0x9B59B6,
         "進入 13:15 Asia/Taipei 強制平倉窗口，禁止留倉過夜。",
     ),
+    SignalEventType.STOP_BREACHED_T0_LOCKED: (
+        "當日觸及停損鎖倉 (STOP_BREACHED_T0_LOCKED)",
+        0xE67E22,
+        "受台股 T+1 賣出限制，當日買進部位無法同日平倉，已排定次一交易日開盤優先出場。",
+    ),
+    SignalEventType.BALANCE_RETURN_EXIT: (
+        "重回平衡區出場 (BALANCE_RETURN_EXIT)",
+        0x8E44AD,
+        "60 分 K 收盤跌回前週價值區內（重回 Balance），依結構規則平倉出場。",
+    ),
+    SignalEventType.PORTFOLIO_DRAWDOWN_HALT: (
+        "波段回撤熔斷停機 (PORTFOLIO_DRAWDOWN_HALT)",
+        0xC0392B,
+        "組合權益自高水位回撤達停機門檻，暫停所有新倉進場並持續保護既有持倉。",
+    ),
 }
 
 
