@@ -1105,8 +1105,9 @@ def _process_swing_live_trade_step(
                     trade.symbol,
                     engine.active_position.stop_price,
                 )
-                journal.upsert_open_position(updated, source="SWING_LIVE")
-                journal.upsert_portfolio_state(risk_engine.state, mode="swing")
+                with journal.transaction():
+                    journal.upsert_open_position(updated, source="SWING_LIVE")
+                    journal.upsert_portfolio_state(risk_engine.state, mode="swing")
 
     trade_events = engine.on_trade(trade)
     if trade_events:
