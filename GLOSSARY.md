@@ -77,8 +77,12 @@ Regular Taiwan equity trading hours (`09:00`–`13:30 Asia/Taipei` on `XTAI` tra
 _Avoid_: Market hours, daily window
 
 **Daily Reset & Profit Rolling**:
-An intraday capital-protection model that resets realized PnL to zero every trading day, caps base per-trade risk at `0.25%` of account equity, halts all entries at a `2.0%` daily max loss, and restricts post-profit aggressive risk to realized intraday profit so worst-case daily outcome remains break-even.
+An intraday capital-protection model that resets realized PnL to zero every trading day, caps per-trade risk (`STOCKPULSE_INTRADAY_RISK_PCT`, default `1.0%` for small-capital board lots, configurable down to `0.25%`), halts all entries at a `2.0%` daily max loss (`DAILY_LOSS_HALT`), optionally enforces 100% intraday Cash Buying Power (`STOCKPULSE_ENFORCE_CASH_CAP`), and restricts post-profit aggressive risk to realized intraday profit so worst-case daily outcome remains break-even.
 _Avoid_: Position sizing, daily budget
+
+**Daily Dynamic Watchlist**:
+The zero-lookahead pre-market selection of up to `5` `XTAI` symbols from `STOCKPULSE_CANDIDATE_SYMBOLS` each trading day, filtering strictly by statutory day-trade eligibility, exact `Decimal` board-lot affordability (`reference_price * board_lot + buy_commission <= equity`), and valid prior-session `Volume Profile`, ranked objectively by prior completed session TWD turnover.
+_Avoid_: Hot-stock picker, momentum screener, static universe
 
 **Cost-Adjusted Break-Even**:
 The protective stop level moved to immediately after price breaks the retest swing extreme, offset outward by statutory Taiwan brokerage commission and `0.15%` day-trade securities transaction tax and rounded to the next protective Taiwan Tick Size.

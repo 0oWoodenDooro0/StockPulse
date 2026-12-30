@@ -11,14 +11,20 @@
 所有設定皆透過環境變數（前綴 `STOCKPULSE_`）與 CLI 參數傳入，執行期狀態儲存於本地 SQLite（`.data/journal.db`），不使用 `.yaml` 設定檔。
 
 ```bash
+STOCKPULSE_STRATEGY_MODE=intraday
 STOCKPULSE_FUGLE_API_KEY=<your-fugle-api-key>
 STOCKPULSE_DISCORD_WEBHOOK_URL=<optional-discord-webhook-url>
 STOCKPULSE_DATA_DIR=.data
-STOCKPULSE_SYMBOLS=2330,2317,2454,2308,2382
-STOCKPULSE_ACCOUNT_EQUITY=1000000
+STOCKPULSE_SYMBOLS=2303,2609,2337,2618,2356
+STOCKPULSE_CANDIDATE_SYMBOLS=0050,2303,2609,2337,2618,2356,3481,2353,1605,2324,2409,2610,2884,2891,2887
+STOCKPULSE_AUTO_SELECT_SYMBOLS=true
+STOCKPULSE_ACCOUNT_EQUITY=100000
 STOCKPULSE_BROKER_FEE_DISCOUNT=0.28
 STOCKPULSE_ALLOW_SHORT=true
 STOCKPULSE_ALLOW_ODD_LOT=false
+STOCKPULSE_INTRADAY_RISK_PCT=0.01
+STOCKPULSE_INTRADAY_DAILY_MAX_LOSS_PCT=0.02
+STOCKPULSE_ENFORCE_CASH_CAP=true
 STOCKPULSE_FUGLE_REST_RPM=50
 STOCKPULSE_FUGLE_WS_MAX_SYMBOLS=5
 STOCKPULSE_PRE_MARKET_LEAD_MINUTES=10
@@ -39,19 +45,23 @@ uv sync
 # 檢視台股交易日曆、盤中時段與下次自動啟動時間 (Asia/Taipei)
 uv run stockcli market status
 
-# 常駐交易日自動排程與完整生命週期通知（自動跳過休市日，08:50 盤前就緒 -> 13:15 強平 -> 13:31 盤後摘要）
+# 每日盤前動態篩選（可當沖、10 萬資金可買整張、依前日成交金額排序前 5 檔）
+uv run stockcli select
+
+# 常駐交易日自動排程與完整生命週期通知（每日盤前自動動態選股，08:50 就緒 -> 13:15 強平 -> 13:31 盤後摘要）
 uv run stockcli serve
 # 單一交易日執行模式（休市日或收盤後立即安全退出，適合外部 timer）
 uv run stockcli serve --once --dry-run
 
 # 透過節流 REST 掃描自選股狀態（可搭配 --notify / --dry-run）
-uv run stockcli scan 2330 2317 2454 --dry-run --notify
+uv run stockcli scan 2303 2609 2337 --dry-run --notify
 
-# 即時 WebSocket trades 監控（單次直連，硬上限 <= 5 檔，支援 --dry-run 與 --aggressive-profit-roll）
-uv run stockcli watch 2330 2317 2454 2308 2382 --dry-run
+# 即時 WebSocket trades 監控（單次直連，硬上限 <= 5 檔，支援 --auto-select / --dry-run / --aggressive-profit-roll）
+uv run stockcli watch --dry-run
 
-# 零前視偏差歷史回測（明確標示 Orderflow Mode: BAR_PROXY，可選 --record 寫入 SQLite）
-uv run stockcli backtest 2330 --start 2026-01-01 --end 2026-03-31 --record
+# 零前視偏差歷史回測（單檔或 --dynamic 每日動態選股組合回測，明確標示 Orderflow Mode: BAR_PROXY）
+uv run stockcli backtest --dynamic --start 2026-07-15 --end 2026-12-30 --record
+uv run stockcli backtest 2303 --start 2026-07-15 --end 2026-12-30 --record
 
 # 檢視 SQLite 當沖日誌統計與近期交易紀錄
 uv run stockcli journal --days 30 --mode LIVE

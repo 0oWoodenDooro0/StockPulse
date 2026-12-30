@@ -824,4 +824,165 @@ def test_property_next_session_window_invariants(
     assert after_end.trade_date == _SHARED_CALENDAR.next_trading_day(win.trade_date)
 
 
+async def test_run_serve_auto_select_symbols_screens_daily_and_excludes_unaffordable(
+    tmp_path: Path,
+) -> None:
+    from stockpulse.scheduler import run_serve
+
+    day_prior = date(2026, 1, 2)
+    day_live = date(2026, 1, 5)
+    clock = _FakeClock(datetime(2026, 1, 5, 8, 50, tzinfo=TAIPEI_TZ))
+
+    metas = {
+        "2330": TickerMeta(
+            symbol="2330",
+            name="台積電",
+            reference_price=Decimal("1050"),
+            limit_up_price=Decimal("1155"),
+            limit_down_price=Decimal("945"),
+            board_lot=1000,
+            can_day_trade=True,
+        ),
+        "2303": TickerMeta(
+            symbol="2303",
+            name="聯電",
+            reference_price=Decimal("60"),
+            limit_up_price=Decimal("66"),
+            limit_down_price=Decimal("54"),
+            board_lot=1000,
+            can_day_trade=True,
+        ),
+        "2618": TickerMeta(
+            symbol="2618",
+            name="長榮航",
+            reference_price=Decimal("40"),
+            limit_up_price=Decimal("44"),
+            limit_down_price=Decimal("36"),
+            board_lot=1000,
+            can_day_trade=True,
+        ),
+    }
+    bars_5m = {
+        "2330": _prior_5m_bars("2330", day_prior, center="1050"),
+        "2303": _prior_5m_bars("2303", day_prior, center="60"),
+        "2618": _prior_5m_bars("2618", day_prior, center="40"),
+    }
+    rest = _FakeRest(metas, bars_5m)
+    stream = _FakeStream(
+        prints_by_call=[[]],
+        clock=clock,
+        hold_open_after_prints=True,
+    )
+    settings = AppSettings(
+        strategy_mode=StrategyMode.INTRADAY,
+        account_equity=Decimal("100000"),
+        allow_short=True,
+        allow_odd_lot=False,
+        enforce_cash_cap=True,
+        auto_select_symbols=True,
+        fugle_ws_max_symbols=2,
+        data_dir=tmp_path,
+    )
+    notifier = _RecordingNotifier()
+
+    with IntradayJournal(tmp_path / "journal.db") as journal:
+        summaries = await run_serve(
+            ["2303"],
+            settings=settings,
+            rest_client=rest,
+            stream_client=stream,
+            calendar=TWSessionCalendar(),
+            journal=journal,
+            notifier=notifier,
+            once=True,
+            auto_select_symbols=True,
+            candidate_symbols=["2330", "2303", "2618"],
+            clock=clock,
+            sleep=clock.sleep,
+        )
+
+    assert len(summaries) == 1
+    assert summaries[0].trade_date == day_live
+    assert summaries[0].bootstrapped_symbols == ["2303", "2618"]
+    assert "2330" not in summaries[0].bootstrapped_symbols
+
+
+async def test_run_serve_auto_select_skipped_in_swing_and_uses_restarted_journal_equity(
+    tmp_path: Path,
+) -> None:
+    from stockpulse.risk.engine import DailySessionRiskState
+    from stockpulse.scheduler import run_serve
+
+    day_prior = date(2026, 1, 2)
+    day_live = date(2026, 1, 5)
+    clock = _FakeClock(datetime(2026, 1, 5, 8, 50, tzinfo=TAIPEI_TZ))
+
+    metas = {
+        "2303": TickerMeta(
+            symbol="2303",
+            name="聯電",
+            reference_price=Decimal("85"),
+            limit_up_price=Decimal("93.5"),
+            limit_down_price=Decimal("76.5"),
+            board_lot=1000,
+            can_day_trade=True,
+        ),
+        "2618": TickerMeta(
+            symbol="2618",
+            name="長榮航",
+            reference_price=Decimal("40"),
+            limit_up_price=Decimal("44"),
+            limit_down_price=Decimal("36"),
+            board_lot=1000,
+            can_day_trade=True,
+        ),
+    }
+    bars_5m = {
+        "2303": _prior_5m_bars("2303", day_prior, center="85"),
+        "2618": _prior_5m_bars("2618", day_prior, center="40"),
+    }
+    rest = _FakeRest(metas, bars_5m)
+    stream = _FakeStream(prints_by_call=[[]], clock=clock, hold_open_after_prints=True)
+    settings = AppSettings(
+        strategy_mode=StrategyMode.INTRADAY,
+        account_equity=Decimal("100000"),
+        allow_short=True,
+        allow_odd_lot=False,
+        enforce_cash_cap=True,
+        auto_select_symbols=True,
+        fugle_ws_max_symbols=2,
+        data_dir=tmp_path,
+    )
+    notifier = _RecordingNotifier()
+
+    # Seed same-day session with starting_equity=60,000 so 2303 (85k) is unaffordable.
+    with IntradayJournal(tmp_path / "journal.db") as journal:
+        journal.upsert_daily_session(
+            DailySessionRiskState(
+                trade_date=day_live,
+                starting_equity=Decimal("60000"),
+                realized_pnl=Decimal("0"),
+            )
+        )
+        summaries = await run_serve(
+            ["2303"],
+            settings=settings,
+            rest_client=rest,
+            stream_client=stream,
+            calendar=TWSessionCalendar(),
+            journal=journal,
+            notifier=notifier,
+            once=True,
+            auto_select_symbols=True,
+            candidate_symbols=["2303", "2618"],
+            clock=clock,
+            sleep=clock.sleep,
+        )
+
+    assert len(summaries) == 1
+    assert summaries[0].bootstrapped_symbols == ["2618"]
+
+
+
+
 

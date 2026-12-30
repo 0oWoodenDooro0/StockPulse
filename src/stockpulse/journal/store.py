@@ -129,6 +129,7 @@ class IntradayJournal:
                 starting_equity TEXT NOT NULL,
                 realized_pnl TEXT NOT NULL,
                 open_risk_json TEXT NOT NULL,
+                open_notional_json TEXT NOT NULL DEFAULT '{}',
                 trades_closed INTEGER NOT NULL,
                 halted INTEGER NOT NULL,
                 halt_reason TEXT,
@@ -202,7 +203,20 @@ class IntradayJournal:
             );
             """
         )
+        self._migrate_daily_sessions_columns()
         self._conn.commit()
+
+    def _migrate_daily_sessions_columns(self) -> None:
+        """Apply idempotent additive migrations to legacy SQLite ``daily_sessions`` tables."""
+        cols = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(daily_sessions)").fetchall()
+        }
+        if "open_notional_json" not in cols:
+            self._conn.execute(
+                "ALTER TABLE daily_sessions "
+                "ADD COLUMN open_notional_json TEXT NOT NULL DEFAULT '{}'"
+            )
 
     def close(self) -> None:
         self._conn.close()
@@ -247,18 +261,23 @@ class IntradayJournal:
             {sym: str(amount) for sym, amount in state.open_risk_by_symbol.items()},
             sort_keys=True,
         )
+        open_notional_serialized = json.dumps(
+            {sym: str(amount) for sym, amount in state.open_notional_by_symbol.items()},
+            sort_keys=True,
+        )
         updated_at = datetime.now(_TAIPEI_TZ).isoformat()
         self._conn.execute(
             """
             INSERT INTO daily_sessions (
                 trade_date, starting_equity, realized_pnl, open_risk_json,
-                trades_closed, halted, halt_reason, base_risk_pct,
-                daily_max_loss_pct, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                open_notional_json, trades_closed, halted, halt_reason,
+                base_risk_pct, daily_max_loss_pct, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(trade_date) DO UPDATE SET
                 starting_equity = excluded.starting_equity,
                 realized_pnl = excluded.realized_pnl,
                 open_risk_json = excluded.open_risk_json,
+                open_notional_json = excluded.open_notional_json,
                 trades_closed = excluded.trades_closed,
                 halted = excluded.halted,
                 halt_reason = excluded.halt_reason,
@@ -271,6 +290,7 @@ class IntradayJournal:
                 str(state.starting_equity),
                 str(state.realized_pnl),
                 open_risk_serialized,
+                open_notional_serialized,
                 state.trades_closed,
                 int(state.halted),
                 state.halt_reason,
@@ -286,7 +306,8 @@ class IntradayJournal:
         row = self._conn.execute(
             """
             SELECT trade_date, starting_equity, realized_pnl, open_risk_json,
-                   trades_closed, halted, halt_reason, base_risk_pct, daily_max_loss_pct
+                   open_notional_json, trades_closed, halted, halt_reason,
+                   base_risk_pct, daily_max_loss_pct
             FROM daily_sessions
             WHERE trade_date = ?
             """,
@@ -296,11 +317,15 @@ class IntradayJournal:
             return None
 
         raw_open_risk: dict[str, str] = json.loads(row["open_risk_json"])
+        raw_open_notional: dict[str, str] = json.loads(row["open_notional_json"] or "{}")
         return DailySessionRiskState(
             trade_date=date.fromisoformat(row["trade_date"]),
             starting_equity=Decimal(row["starting_equity"]),
             realized_pnl=Decimal(row["realized_pnl"]),
             open_risk_by_symbol={sym: Decimal(val) for sym, val in raw_open_risk.items()},
+            open_notional_by_symbol={
+                sym: Decimal(val) for sym, val in raw_open_notional.items()
+            },
             trades_closed=int(row["trades_closed"]),
             halted=bool(row["halted"]),
             halt_reason=row["halt_reason"],

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -473,6 +474,124 @@ def test_profit_rolling_caps_risk_to_house_money() -> None:
     engine.record_closed_trade("2317", Decimal("0"))
     engine.record_closed_trade("2308", Decimal("10000"))
     assert engine.active_trade_risk_budget(aggressive_profit_roll=True) == Decimal("2500")
+
+
+def test_intraday_cash_cap_enforces_board_lot_affordability_and_open_notional() -> None:
+    engine = IntradayRiskEngine(
+        Decimal("100000"),
+        date(2026, 12, 30),
+        base_risk_pct=Decimal("0.01"),
+        daily_max_loss_pct=Decimal("0.02"),
+        enforce_cash_cap=True,
+    )
+    assert engine.available_cash == Decimal("100000")
+
+    # 100 TWD x 1000 = 100,000 + 40 buy commission = 100,040 > 100,000 -> rejected
+    too_expensive = engine.evaluate_entry(
+        "2303", TradeSide.LONG, Decimal("100"), Decimal("99.5"), allow_odd_lot=False
+    )
+    assert too_expensive.approved is False
+    assert too_expensive.reject_reason == "INSUFFICIENT_CASH_FOR_MIN_UNIT"
+    assert too_expensive.shares == 0
+
+    # 20 TWD with tight 0.05 stop and 1,000 TWD budget: risk alone would allow >5 lots,
+    # but cash cap (100,000 TWD incl. commission) caps at 4 lots (80,000 + 32 = 80,032).
+    capped = engine.evaluate_entry(
+        "2610", TradeSide.LONG, Decimal("20"), Decimal("19.95"), allow_odd_lot=False
+    )
+    assert capped.approved is True
+    assert capped.lots == 4
+    assert capped.shares == 4000
+    assert capped.notional == Decimal("80000")
+    assert capped.required_cash == Decimal("80032")
+    assert capped.required_cash <= engine.available_cash
+
+    # Reserve open notional on 2356 (60,000 + 24 comm = 60,024); remaining cash = 39,976
+    engine.register_open_risk("2356", Decimal("500"), notional=Decimal("60024"))
+    assert engine.available_cash == Decimal("39976")
+
+    # A 45 TWD stock (45,020 required) cannot fit in remaining 39,976 cash
+    blocked = engine.evaluate_entry(
+        "2618", TradeSide.LONG, Decimal("45"), Decimal("44.8"), allow_odd_lot=False
+    )
+    assert blocked.approved is False
+    assert blocked.reject_reason == "INSUFFICIENT_CASH_FOR_MIN_UNIT"
+
+    # A 30 TWD stock (30,020 required) fits in 1 board lot
+    second = engine.evaluate_entry(
+        "2353", TradeSide.LONG, Decimal("30"), Decimal("29.7"), allow_odd_lot=False
+    )
+    assert second.approved is True
+    assert second.lots == 1
+    assert second.required_cash <= engine.available_cash
+
+    # Closing 2356 releases its open notional and updates available cash by net PnL
+    engine.record_closed_trade("2356", Decimal("-400"))
+    assert engine.open_notional_total == Decimal("0")
+    assert engine.available_cash == Decimal("99600")
+
+
+def test_journal_persists_open_notional_and_migrates_legacy_daily_sessions(tmp_path: Path) -> None:
+    db_path = tmp_path / "journal.db"
+    day = date(2026, 12, 30)
+
+    # 1. Create a legacy daily_sessions table without open_notional_json and verify auto-migration.
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE daily_sessions (
+                trade_date TEXT PRIMARY KEY,
+                starting_equity TEXT NOT NULL,
+                realized_pnl TEXT NOT NULL,
+                open_risk_json TEXT NOT NULL,
+                trades_closed INTEGER NOT NULL,
+                halted INTEGER NOT NULL,
+                halt_reason TEXT,
+                base_risk_pct TEXT NOT NULL,
+                daily_max_loss_pct TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO daily_sessions VALUES (
+                '2026-12-29', '100000', '0', '{}', 0, 0, NULL,
+                '0.01', '0.02', '2026-12-29T09:00:00+08:00'
+            )
+            """
+        )
+        conn.commit()
+
+    with IntradayJournal(db_path) as journal:
+        legacy = journal.get_daily_session(date(2026, 12, 29))
+        assert legacy is not None
+        assert legacy.open_notional_by_symbol == {}
+
+        engine = IntradayRiskEngine(
+            Decimal("100000"),
+            day,
+            base_risk_pct=Decimal("0.01"),
+            enforce_cash_cap=True,
+        )
+        engine.register_open_risk("2303", Decimal("500"), notional=Decimal("84834"))
+        journal.upsert_daily_session(engine.state)
+
+    # 2. Reopen journal (simulating mid-session restart) and confirm cash reservation survives.
+    with IntradayJournal(db_path) as reopened:
+        loaded = reopened.get_daily_session(day)
+        assert loaded is not None
+        assert loaded.open_notional_by_symbol == {"2303": Decimal("84834")}
+        restored = IntradayRiskEngine(
+            loaded.starting_equity, day, enforce_cash_cap=True
+        )
+        restored.state = loaded
+        assert restored.available_cash == Decimal("15166")
+        blocked = restored.evaluate_entry(
+            "2618", TradeSide.LONG, Decimal("46"), Decimal("45.8"), allow_odd_lot=False
+        )
+        assert blocked.approved is False
+        assert blocked.reject_reason == "INSUFFICIENT_CASH_FOR_MIN_UNIT"
 
 
 def test_journal_session_and_signal_events_roundtrip(tmp_path: Path) -> None:

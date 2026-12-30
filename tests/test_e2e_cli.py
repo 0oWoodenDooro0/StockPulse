@@ -237,8 +237,8 @@ def _build_impulse_and_trigger_1m_bars(symbol: str, day: date, *, exit_mode: str
         # Hold quietly above stop (106.5) and below retest_extreme (108) -> forced EOD flatten.
         bars.append(_bar(symbol, t0 + timedelta(minutes=22), 1, "107", "107.5", "107", "107", 20))
     elif exit_mode == "stop_loss":
-        # Immediate stop hit below 106.5 (1 tick behind outlier bar close 107).
-        bars.append(_bar(symbol, t0 + timedelta(minutes=22), 1, "107", "107", "106", "106", 30))
+        # Immediate stop hit below structural stop (105.0, 1 tick behind LVN 105.5).
+        bars.append(_bar(symbol, t0 + timedelta(minutes=22), 1, "107", "107", "104.5", "104.5", 30))
     return bars
 
 
@@ -592,7 +592,7 @@ def test_backtest_runner_daily_loss_halt_blocks_subsequent_entries(tmp_path: Pat
         )
         minute += 1
         bars_1m_list.append(
-            _bar(symbol, t0 + timedelta(minutes=minute), 1, "107", "107", "106", "106", 20)
+            _bar(symbol, t0 + timedelta(minutes=minute), 1, "107", "107", "104.5", "104.5", 20)
         )
         minute += 1
 
@@ -603,6 +603,8 @@ def test_backtest_runner_daily_loss_halt_blocks_subsequent_entries(tmp_path: Pat
         account_equity=Decimal("1000000"),
         allow_short=True,
         allow_odd_lot=False,
+        intraday_risk_pct=Decimal("0.01"),
+        intraday_daily_max_loss_pct=Decimal("0.02"),
         data_dir=tmp_path,
     )
     runner = BacktestRunner(
@@ -611,11 +613,11 @@ def test_backtest_runner_daily_loss_halt_blocks_subsequent_entries(tmp_path: Pat
         settings,
     )
     report = runner.run(symbol, day_trade, day_trade)
-    # 8 trades x 3 lots (-2,237 each) + trade #9 dynamically shrunk to 2 lots (-1,491)
-    # leaves remaining daily allowance < 1 lot -> cycles 10-12 are deterministically blocked!
-    assert len(report.trades) == 9
-    assert report.trades[-1].shares == 2000
-    assert Decimal("-20000") <= report.summary.net_pnl < Decimal("-19000")
+    # 1.0% risk (10,000 TWD) on structural stop 107 -> 105 (~2,235/lot) takes 4 lots/trade;
+    # after 2 full stops + 1 shrunk trade, remaining daily allowance < 1 lot -> blocked!
+    assert len(report.trades) == 3
+    assert report.trades[-1].shares < report.trades[0].shares
+    assert Decimal("-20000") <= report.summary.net_pnl < Decimal("-18000")
 
 
 def test_backtest_runner_eod_gap_triggers_daily_loss_halt(tmp_path: Path) -> None:
@@ -1025,7 +1027,13 @@ async def test_run_watch_full_flow_direction_lvn_trigger_be_poc_tp(tmp_path: Pat
         allow_odd_lot=False,
         data_dir=tmp_path,
     )
-    risk = IntradayRiskEngine(settings.account_equity, day_live)
+    risk = IntradayRiskEngine(
+        settings.account_equity,
+        day_live,
+        base_risk_pct=settings.intraday_risk_pct,
+        daily_max_loss_pct=settings.intraday_daily_max_loss_pct,
+        enforce_cash_cap=settings.enforce_cash_cap,
+    )
     journal = IntradayJournal(tmp_path / "journal.db")
     sent_payloads: list[dict] = []
 
@@ -1125,7 +1133,13 @@ async def test_run_watch_rollover_tick_does_not_leak_into_prior_minute_bar(
         allow_odd_lot=False,
         data_dir=tmp_path,
     )
-    risk = IntradayRiskEngine(settings.account_equity, day_live)
+    risk = IntradayRiskEngine(
+        settings.account_equity,
+        day_live,
+        base_risk_pct=settings.intraday_risk_pct,
+        daily_max_loss_pct=settings.intraday_daily_max_loss_pct,
+        enforce_cash_cap=settings.enforce_cash_cap,
+    )
     journal = IntradayJournal(tmp_path / "journal.db")
     events = await run_watch(
         [symbol],
@@ -1220,7 +1234,13 @@ async def test_run_watch_daily_loss_halt_blocks_entries_and_persists(tmp_path: P
         allow_odd_lot=False,
         data_dir=tmp_path,
     )
-    risk = IntradayRiskEngine(settings.account_equity, day_live)
+    risk = IntradayRiskEngine(
+        settings.account_equity,
+        day_live,
+        base_risk_pct=settings.intraday_risk_pct,
+        daily_max_loss_pct=settings.intraday_daily_max_loss_pct,
+        enforce_cash_cap=settings.enforce_cash_cap,
+    )
     # Pre-load a >= 2% daily loss halt!
     risk.record_closed_trade(symbol, Decimal("-20000"))
     assert risk.state.halted is True
@@ -1408,5 +1428,100 @@ def test_configure_logging_silences_httpx_webhook_secret_info_logs(
     finally:
         httpx_logger.setLevel(prev_httpx_level)
         httpcore_logger.setLevel(prev_httpcore_level)
+
+
+def test_backtest_runner_dynamic_daily_selection_and_cli_select(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from typer.testing import CliRunner
+
+    from stockpulse.backtest import BacktestRunner
+    from stockpulse.cli import app
+    from stockpulse.config import AppSettings, StrategyMode
+    from stockpulse.market.calendar import TWSessionCalendar
+    from stockpulse.market.models import TickerMeta
+
+    day_prior = date(2026, 1, 2)
+    day_trade = date(2026, 1, 5)
+    meta = {
+        "2330": TickerMeta(
+            symbol="2330",
+            name="台積電",
+            reference_price=Decimal("1000"),
+            limit_up_price=Decimal("1100"),
+            limit_down_price=Decimal("900"),
+            board_lot=1000,
+            can_day_trade=True,
+        ),
+        "2303": TickerMeta(
+            symbol="2303",
+            name="聯電",
+            reference_price=Decimal("50"),
+            limit_up_price=Decimal("55"),
+            limit_down_price=Decimal("45"),
+            board_lot=1000,
+            can_day_trade=True,
+        ),
+        "2618": TickerMeta(
+            symbol="2618",
+            name="長榮航",
+            reference_price=Decimal("40"),
+            limit_up_price=Decimal("44"),
+            limit_down_price=Decimal("36"),
+            board_lot=1000,
+            can_day_trade=True,
+        ),
+    }
+    bars_5m = {
+        "2330": _build_prior_5m_profile_bars("2330", day_prior, center="1000"),
+        "2303": _build_prior_5m_profile_bars("2303", day_prior, center="50"),
+        "2618": _build_prior_5m_profile_bars("2618", day_prior, center="40"),
+    }
+    bars_1m: dict[str, list] = {"2330": [], "2303": [], "2618": []}
+    fake_rest = _FakeRestClient(meta, bars_5m, bars_1m)
+
+    settings = AppSettings(
+        strategy_mode=StrategyMode.INTRADAY,
+        account_equity=Decimal("100000"),
+        allow_short=True,
+        allow_odd_lot=False,
+        enforce_cash_cap=True,
+        data_dir=tmp_path,
+    )
+    report = BacktestRunner(fake_rest, TWSessionCalendar(), settings).run_dynamic(
+        ["2330", "2303", "2618"], day_trade, day_trade, max_symbols=2
+    )
+    assert report.trading_days_evaluated == 1
+    # 2330 (1,000,000 TWD/lot) is excluded; 2303 (higher turnover than 2618) ranks first.
+    assert report.daily_selections[day_trade] == ["2303", "2618"]
+
+    # CLI `stockcli select` and `stockcli backtest --dynamic` work cleanly end-to-end.
+    monkeypatch.setenv("STOCKPULSE_FUGLE_API_KEY", "test-key")
+    monkeypatch.setenv("STOCKPULSE_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("STOCKPULSE_CANDIDATE_SYMBOLS", "2330,2303,2618")
+
+    class _PatchedRest:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return fake_rest
+
+        def __exit__(self, *_exc) -> None:
+            return None
+
+    monkeypatch.setattr("stockpulse.cli.FugleRestClient", _PatchedRest)
+    cli_runner = CliRunner()
+    sel_res = cli_runner.invoke(app, ["select", "--date", "2026-01-05", "--max-symbols", "2"])
+    assert sel_res.exit_code == 0, sel_res.output
+    assert "Selected (2): 2303,2618" in sel_res.output
+
+    dyn_res = cli_runner.invoke(
+        app, ["backtest", "--dynamic", "--start", "2026-01-05", "--end", "2026-01-05"]
+    )
+    assert dyn_res.exit_code == 0, dyn_res.output
+    assert "Dynamic Intraday Backtest" in dyn_res.output
+
 
 
