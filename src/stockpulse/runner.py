@@ -10,7 +10,7 @@ from typing import Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from stockpulse.config import AppSettings, normalize_tw_symbol
+from stockpulse.config import AppSettings, dedupe_tw_symbols
 from stockpulse.engine.state_machine import (
     ActivePositionPlan,
     EngineState,
@@ -94,17 +94,6 @@ class _OpenLiveTrade:
     shares: int
     max_loss: Decimal
     cost_adjusted_be: Decimal | None
-
-
-def _dedupe_symbols(symbols: Sequence[str]) -> list[str]:
-    seen: set[str] = set()
-    result: list[str] = []
-    for raw in symbols:
-        sym = normalize_tw_symbol(raw)
-        if sym not in seen:
-            seen.add(sym)
-            result.append(sym)
-    return result
 
 
 def _lookback_start(calendar: TWSessionCalendar, prev_day: date) -> date:
@@ -207,7 +196,7 @@ def run_scan(
     prev_day = calendar.previous_trading_day(scan_date)
     rows: list[SymbolScanRow] = []
 
-    for sym in _dedupe_symbols(symbols):
+    for sym in dedupe_tw_symbols(symbols):
         try:
             meta = rest_client.fetch_ticker_meta(sym)
             prior_profile, prior_pocs = _load_prior_profile_and_pocs(
@@ -263,7 +252,7 @@ def run_scan(
                 sym,
                 type(exc).__name__,
             )
-            rows.append(SymbolScanRow(symbol=sym, degraded_reason=str(exc)))
+            rows.append(SymbolScanRow(symbol=sym, degraded_reason=type(exc).__name__))
 
     if notifier is not None and rows:
         notifier.send_payload(notifier.format_scan_embed(rows), dry_run=dry_run)
@@ -317,6 +306,7 @@ def _process_live_events(
                             retest_extreme=event.retest_extreme or event.price,
                             target_poc=event.target_poc,
                             is_trend_extension=event.is_trend_extension,
+                            cost_adjusted_be=sizing.cost_adjusted_be,
                         )
                     )
                     risk_engine.register_open_risk(event.symbol, sizing.estimated_max_loss)
@@ -487,24 +477,13 @@ async def run_watch(
             journal.upsert_daily_session(risk_engine.state)
             halted_notified = False
 
-        trade_events = engine.on_trade(trade)
-        if trade_events:
-            halted_notified = _process_live_events(
-                trade_events,
-                meta_by_symbol=meta_by_symbol,
-                engines=engines,
-                open_trades=open_trades,
-                emitted_events=emitted_events,
-                risk_engine=risk_engine,
-                journal=journal,
-                notifier=notifier,
-                settings=settings,
-                dry_run=dry_run,
-                aggressive_profit_roll=aggressive_profit_roll,
-                halted_notified=halted_notified,
-            )
-
-        completed_bars = sorted(aggregator.ingest(trade), key=lambda b: b.timeframe_minutes)
+        completed_bars = sorted(
+            aggregator.ingest(trade),
+            key=lambda b: (
+                b.timestamp + timedelta(minutes=b.timeframe_minutes),
+                b.timeframe_minutes,
+            ),
+        )
         for bar in completed_bars:
             bar_events = (
                 engine.on_1m_bar(bar) if bar.timeframe_minutes == 1 else engine.on_5m_bar(bar)
@@ -524,6 +503,23 @@ async def run_watch(
                     aggressive_profit_roll=aggressive_profit_roll,
                     halted_notified=halted_notified,
                 )
+
+        trade_events = engine.on_trade(trade)
+        if trade_events:
+            halted_notified = _process_live_events(
+                trade_events,
+                meta_by_symbol=meta_by_symbol,
+                engines=engines,
+                open_trades=open_trades,
+                emitted_events=emitted_events,
+                risk_engine=risk_engine,
+                journal=journal,
+                notifier=notifier,
+                settings=settings,
+                dry_run=dry_run,
+                aggressive_profit_roll=aggressive_profit_roll,
+                halted_notified=halted_notified,
+            )
 
         if max_events is not None and len(emitted_events) >= max_events:
             break

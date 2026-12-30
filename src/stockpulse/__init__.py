@@ -1,3 +1,3 @@
-"""StockPulse: TW/US short-swing prediction and post-open Gemini advisory system."""
+"""StockPulse: Taiwan (XTAI) Auction Market Theory & Orderflow intraday engine."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from decimal import Decimal
 from pathlib import Path
 
@@ -16,6 +17,18 @@ def normalize_tw_symbol(symbol: str) -> str:
     if not cleaned or not _TW_SYMBOL_RE.match(cleaned):
         raise ValueError(f"Invalid Taiwan symbol: {symbol!r}")
     return cleaned
+
+
+def dedupe_tw_symbols(symbols: Sequence[str]) -> list[str]:
+    """Normalize and deduplicate Taiwan equity symbols while preserving order."""
+    seen: set[str] = set()
+    result: list[str] = []
+    for raw in symbols:
+        sym = normalize_tw_symbol(raw)
+        if sym not in seen:
+            seen.add(sym)
+            result.append(sym)
+    return result
 
 
 class AppSettings(BaseSettings):
@@ -55,14 +68,4 @@ class AppSettings(BaseSettings):
     @property
     def symbol_list(self) -> list[str]:
         """Return deduplicated normalized Taiwan symbols preserving order."""
-        seen: set[str] = set()
-        result: list[str] = []
-        for raw in self.symbols.split(","):
-            stripped = raw.strip()
-            if not stripped:
-                continue
-            sym = normalize_tw_symbol(stripped)
-            if sym not in seen:
-                seen.add(sym)
-                result.append(sym)
-        return result
+        return dedupe_tw_symbols([raw for raw in self.symbols.split(",") if raw.strip()])

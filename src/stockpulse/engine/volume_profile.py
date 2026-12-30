@@ -7,11 +7,10 @@ from decimal import Decimal
 import numpy as np
 from pydantic import BaseModel, ConfigDict
 
-from stockpulse.market.models import CandleBar, TradePrint
+from stockpulse.market.models import SESSION_MARKER_SERIAL, CandleBar, TradePrint
 from stockpulse.market.ticks import round_to_tick, step_ticks
 
 _VALUE_AREA_RATIO = Decimal("0.70")
-_CLOSING_AUCTION_SERIAL = 99999999
 
 
 class VolumeProfile(BaseModel):
@@ -123,7 +122,7 @@ def build_volume_profile_from_trades(trades: Sequence[TradePrint]) -> VolumeProf
     """Build a Volume Profile from non-trial trade prints aligned to TW tick sizes."""
     raw_bins: dict[Decimal, int] = defaultdict(int)
     for trade in trades:
-        if trade.is_trial or trade.serial == _CLOSING_AUCTION_SERIAL or trade.size <= 0:
+        if trade.is_trial or trade.serial == SESSION_MARKER_SERIAL or trade.size <= 0:
             continue
         tick_price = round_to_tick(trade.price, "nearest")
         raw_bins[tick_price] += trade.size

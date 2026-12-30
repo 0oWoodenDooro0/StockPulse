@@ -540,6 +540,32 @@ class TestFugleStreamClient:
         bad["data"][0]["size"] = 0
         assert client.parse_trade_message(bad) is None
 
+    @pytest.mark.parametrize("bad_price", ["NaN", "Infinity", "-Infinity", "not-a-number"])
+    def test_parse_trade_message_rejects_non_finite_or_invalid_price(
+        self, bad_price: str
+    ) -> None:
+        from stockpulse.market.fugle import FugleStreamClient
+
+        client = FugleStreamClient("key")
+        msg = _trade_message(10)
+        msg["data"][0]["price"] = bad_price
+        assert client.parse_trade_message(msg) is None
+
+    def test_parse_trade_message_drops_missing_timestamp_with_degraded_log(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from stockpulse.market.fugle import FugleStreamClient
+
+        client = FugleStreamClient("key")
+        msg = _trade_message(11)
+        del msg["data"][0]["timestamp"]
+        with caplog.at_level(logging.WARNING, logger="stockpulse.market.fugle"):
+            assert client.parse_trade_message(msg) is None
+        assert any(
+            "status=DEGRADED" in rec.message and "missing_timestamp" in rec.message
+            for rec in caplog.records
+        )
+
 
 # ---------------------------------------------------------------------------
 # LocalBarAggregator

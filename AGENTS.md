@@ -17,7 +17,7 @@ Read [`GLOSSARY.md`](GLOSSARY.md) and [`docs/adr/`](docs/adr/) before modifying 
 ## Commands
 
 - Install / sync dev environment: `uv sync`
-- Targeted tests: `uv run pytest tests/test_risk.py`
+- Targeted tests: `uv run pytest tests/test_risk_and_journal.py`
 - Full verification: `uv run ruff check src tests && uv run pytest`
 - CLI entrypoint: `uv run stockcli --help`
 

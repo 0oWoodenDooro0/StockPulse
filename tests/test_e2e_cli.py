@@ -783,7 +783,7 @@ def test_run_scan_happy_path_and_degraded_isolation(
 
     hon_hai = rows[1]
     assert hon_hai.symbol == "2317"
-    assert hon_hai.degraded_reason is not None
+    assert hon_hai.degraded_reason == "FugleAPIError"
     assert any("status=DEGRADED" in rec.message for rec in caplog.records)
 
 
@@ -999,6 +999,74 @@ async def test_run_watch_full_flow_direction_lvn_trigger_be_poc_tp(tmp_path: Pat
     assert risk.state.realized_pnl == live_trades[0].net_pnl
     expected_be = compute_cost_adjusted_be(TradeSide.LONG, Decimal("107"), 3000, Decimal("0.28"))
     assert expected_be >= Decimal("107.5")
+    move_to_be_event = next(e for e in events if e.event_type == SignalEventType.MOVE_TO_BE)
+    assert move_to_be_event.stop_price == expected_be
+    move_to_be_payload = sent_payloads[events.index(move_to_be_event)]
+    assert str(expected_be) in str(move_to_be_payload)
+    journal_be = [
+        e for e in journal.list_signal_events(symbol=symbol) if e["event_type"] == "MOVE_TO_BE"
+    ]
+    assert len(journal_be) == 1
+    assert journal_be[0]["details"]["stop_price"] == str(expected_be)
+    journal.close()
+
+
+async def test_run_watch_rollover_tick_does_not_leak_into_prior_minute_bar(
+    tmp_path: Path,
+) -> None:
+    from stockpulse.config import AppSettings
+    from stockpulse.journal import IntradayJournal
+    from stockpulse.market.calendar import TWSessionCalendar
+    from stockpulse.market.models import TickerMeta
+    from stockpulse.risk.engine import IntradayRiskEngine
+    from stockpulse.runner import run_watch
+
+    symbol = "2330"
+    day_prior = date(2026, 1, 2)
+    day_live = date(2026, 1, 5)
+    meta = {
+        symbol: TickerMeta(
+            symbol=symbol,
+            name="台積電",
+            reference_price=Decimal("100"),
+            limit_up_price=Decimal("110"),
+            limit_down_price=Decimal("90"),
+            board_lot=1000,
+            can_day_trade=True,
+        )
+    }
+    bars_5m = {symbol: _build_prior_5m_profile_bars(symbol, day_prior, center="100")}
+    t0 = datetime(2026, 1, 5, 9, 0, tzinfo=TAIPEI_TZ)
+
+    # 09:00..09:04 closes at 102.5 (> VAH 101.0) with NEGATIVE CVD (-5).
+    # The 09:05:00 rollover tick is a huge BUY (+500). It MUST NOT leak into
+    # the 09:00 5m bar's OUT_OF_BALANCE evaluation!
+    prints = [
+        _trade_print(symbol, t0 + timedelta(seconds=10), "102.0", 10, bid="102.0", ask="102.5"),
+        _trade_print(
+            symbol, t0 + timedelta(minutes=4, seconds=50), "102.5", 5, bid="102.0", ask="102.5"
+        ),
+        _trade_print(
+            symbol, t0 + timedelta(minutes=5, seconds=0), "103.0", 500, bid="102.5", ask="103.0"
+        ),
+    ]
+    stream = _FakeStreamClient(prints)
+    rest = _FakeRestClient(meta, bars_5m)
+    settings = AppSettings(account_equity=Decimal("1000000"), data_dir=tmp_path)
+    risk = IntradayRiskEngine(settings.account_equity, day_live)
+    journal = IntradayJournal(tmp_path / "journal.db")
+    events = await run_watch(
+        [symbol],
+        settings=settings,
+        rest_client=rest,
+        stream_client=stream,
+        calendar=TWSessionCalendar(),
+        risk_engine=risk,
+        journal=journal,
+        notifier=DiscordNotifier(),
+        dry_run=True,
+    )
+    assert events == []
     journal.close()
 
 
@@ -1193,6 +1261,7 @@ def test_cli_scan_backtest_and_journal(
     assert bt_res.exit_code == 0, bt_res.output
     assert "BAR_PROXY" in bt_res.output
     assert "Backtest Report: 2330" in bt_res.output
+    assert "Expectancy" in bt_res.output
 
     journal_res = runner.invoke(app, ["journal", "--mode", "BACKTEST"])
     assert journal_res.exit_code == 0, journal_res.output

@@ -21,6 +21,7 @@ from stockpulse.engine.volume_profile import (
 )
 from stockpulse.market.calendar import EOD_FLATTEN_TIME, TAIPEI_TZ
 from stockpulse.market.models import (
+    SESSION_MARKER_SERIAL,
     AggressorSide,
     CandleBar,
     OrderflowMode,
@@ -29,7 +30,6 @@ from stockpulse.market.models import (
 )
 from stockpulse.market.ticks import round_to_tick, step_ticks
 
-_CLOSING_AUCTION_SERIAL = 99999999
 _TREND_EXTENSION_RANGE_MULTIPLIER = Decimal("2")
 
 
@@ -87,6 +87,7 @@ class ActivePositionPlan(BaseModel):
     target_poc: Decimal | None = None
     is_trend_extension: bool = False
     trailing_stop_price: Decimal | None = None
+    cost_adjusted_be: Decimal | None = None
 
 
 def _to_taipei(ts: datetime) -> datetime:
@@ -338,7 +339,11 @@ class SymbolAuctionEngine:
 
             # 3) Move to Cost-Adjusted Break-Even once retest extreme is broken.
             if not pos.moved_to_be and high > pos.retest_extreme:
+                be_stop = (
+                    pos.cost_adjusted_be if pos.cost_adjusted_be is not None else pos.entry_price
+                )
                 pos.moved_to_be = True
+                pos.stop_price = be_stop
                 events.append(
                     SignalEvent(
                         timestamp=ts,
@@ -347,7 +352,7 @@ class SymbolAuctionEngine:
                         side=pos.side,
                         price=high,
                         orderflow_mode=self.orderflow_mode,
-                        stop_price=pos.entry_price,
+                        stop_price=be_stop,
                         target_poc=pos.target_poc,
                         retest_extreme=pos.retest_extreme,
                         is_trend_extension=pos.is_trend_extension,
@@ -404,7 +409,9 @@ class SymbolAuctionEngine:
             return events
 
         if not pos.moved_to_be and low < pos.retest_extreme:
+            be_stop = pos.cost_adjusted_be if pos.cost_adjusted_be is not None else pos.entry_price
             pos.moved_to_be = True
+            pos.stop_price = be_stop
             events.append(
                 SignalEvent(
                     timestamp=ts,
@@ -413,7 +420,7 @@ class SymbolAuctionEngine:
                     side=pos.side,
                     price=low,
                     orderflow_mode=self.orderflow_mode,
-                    stop_price=pos.entry_price,
+                    stop_price=be_stop,
                     target_poc=pos.target_poc,
                     retest_extreme=pos.retest_extreme,
                     is_trend_extension=pos.is_trend_extension,
@@ -493,7 +500,7 @@ class SymbolAuctionEngine:
 
     def on_trade(self, trade: TradePrint) -> list[SignalEvent]:
         """Process one live trade print in ``TICK_AGGRESSOR`` mode."""
-        if trade.is_trial or trade.serial == _CLOSING_AUCTION_SERIAL:
+        if trade.is_trial or trade.serial == SESSION_MARKER_SERIAL:
             return []
 
         eod = self.check_eod_flatten(trade.timestamp, trade.price)
@@ -580,8 +587,10 @@ class SymbolAuctionEngine:
             bar_delta = self._bar_proxy_1m.last_delta
 
         if self.state in (EngineState.IN_POSITION_LONG, EngineState.IN_POSITION_SHORT):
-            self._update_trailing_stop(bar)
-            return self._check_position_price(bar.timestamp, bar.low, bar.high)
+            events = self._check_position_price(bar.timestamp, bar.low, bar.high)
+            if self.position is not None:
+                self._update_trailing_stop(bar)
+            return events
 
         events: list[SignalEvent] = []
         if self.state == EngineState.IMBALANCE_LONG:
@@ -617,6 +626,7 @@ class SymbolAuctionEngine:
             if (
                 self._retest_counter_flow_seen
                 and self._retest_big_trade is not None
+                and self.current_cvd > 0
                 and is_full_body_confirmation(bar, TradeSide.LONG, self.active_lvn)
             ):
                 stop_price = _safe_step_down(
@@ -672,6 +682,7 @@ class SymbolAuctionEngine:
             if (
                 self._retest_counter_flow_seen
                 and self._retest_big_trade is not None
+                and self.current_cvd < 0
                 and is_full_body_confirmation(bar, TradeSide.SHORT, self.active_lvn)
             ):
                 stop_price = step_ticks(round_to_tick(self._retest_big_trade.price, "nearest"), 1)

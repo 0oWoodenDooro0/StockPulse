@@ -13,14 +13,20 @@ import logging
 import time
 from collections.abc import AsyncIterator, Callable, Sequence
 from datetime import UTC, date, datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
 import httpx
 
+from stockpulse.config import dedupe_tw_symbols, normalize_tw_symbol
 from stockpulse.market.calendar import TAIPEI_TZ
-from stockpulse.market.models import CandleBar, TickerMeta, TradePrint
+from stockpulse.market.models import (
+    SESSION_MARKER_SERIAL,
+    CandleBar,
+    TickerMeta,
+    TradePrint,
+)
 from stockpulse.market.ticks import daily_price_limits
 
 logger = logging.getLogger(__name__)
@@ -28,7 +34,6 @@ logger = logging.getLogger(__name__)
 _BASE_URL = "https://api.fugle.tw/marketdata/v1.0/stock"
 # Fugle rejects historical-candle ranges of >= 1 year; chunk well below the cap.
 _MAX_HISTORICAL_CHUNK_DAYS = 300
-_SESSION_MARKER_SERIAL = 99999999
 _MAX_TRADE_PAGE_SIZE = 500
 
 
@@ -112,17 +117,20 @@ def _extract_data(payload: Any) -> Any:
 def _decimal_or_none(value: Any) -> Decimal | None:
     if value is None:
         return None
-    return Decimal(str(value))
+    try:
+        return Decimal(str(value))
+    except InvalidOperation:
+        return None
 
 
 def _is_valid_trade_item(item: dict[str, Any]) -> bool:
-    """Reject auction prints, session markers, and non-positive price/size (anti-leakage)."""
+    """Reject auction prints, session markers, and non-positive/non-finite price/size."""
     if bool(item.get("isTrial", False)):
         return False
-    if item.get("serial") == _SESSION_MARKER_SERIAL:
+    if item.get("serial") == SESSION_MARKER_SERIAL:
         return False
     price = _decimal_or_none(item.get("price"))
-    if price is None or price <= Decimal("0"):
+    if price is None or not price.is_finite() or price <= Decimal("0"):
         return False
     size = item.get("size", item.get("volume"))
     if size is None:
@@ -141,10 +149,16 @@ def _parse_trade_item(
         (item[k] for k in ("time", "timestamp", "ts") if item.get(k) is not None),
         None,
     )
-    timestamp = _parse_timestamp(ts_raw) if ts_raw is not None else datetime.now(TAIPEI_TZ)
     sym = item.get("symbol") or default_symbol
+    if ts_raw is None:
+        logger.warning(
+            "status=DEGRADED parse_trade symbol=%s cause=missing_timestamp",
+            sym or "unknown",
+        )
+        return None
     if not sym:
         return None
+    timestamp = _parse_timestamp(ts_raw)
     return TradePrint(
         symbol=str(sym),
         timestamp=timestamp,
@@ -394,15 +408,7 @@ class FugleStreamClient:
 
     def validate_symbols(self, symbols: Sequence[str]) -> list[str]:
         """Normalize + dedupe symbols; reject empty or > Free Tier cap lists."""
-        from stockpulse.config import normalize_tw_symbol
-
-        seen: set[str] = set()
-        normalized: list[str] = []
-        for raw in symbols:
-            symbol = normalize_tw_symbol(raw)
-            if symbol not in seen:
-                seen.add(symbol)
-                normalized.append(symbol)
+        normalized = dedupe_tw_symbols(symbols)
         if not normalized:
             raise ValueError("stream_trades requires at least one symbol")
         if len(normalized) > self._max_symbols:
@@ -544,7 +550,7 @@ class LocalBarAggregator:
 
     def ingest(self, trade: TradePrint) -> list[CandleBar]:
         """Absorb one print; return any bars completed by its bucket rollover."""
-        if trade.is_trial or trade.serial == _SESSION_MARKER_SERIAL:
+        if trade.is_trial or trade.serial == SESSION_MARKER_SERIAL:
             return []
         emitted: list[CandleBar] = []
         local = trade.timestamp.astimezone(TAIPEI_TZ)
@@ -574,8 +580,6 @@ class LocalBarAggregator:
 
     def flush(self, symbol: str | None = None) -> list[CandleBar]:
         """Emit and clear open buckets (all symbols, or one when ``symbol`` given)."""
-        from stockpulse.config import normalize_tw_symbol
-
         target = normalize_tw_symbol(symbol) if symbol is not None else None
         emitted: list[CandleBar] = []
         for key in list(self._buckets):

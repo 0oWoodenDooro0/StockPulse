@@ -301,6 +301,7 @@ class BacktestRunner:
                         retest_extreme=event.retest_extreme or event.price,
                         target_poc=event.target_poc,
                         is_trend_extension=event.is_trend_extension,
+                        cost_adjusted_be=sizing.cost_adjusted_be,
                     )
                 )
                 risk_engine.register_open_risk(symbol, sizing.estimated_max_loss)

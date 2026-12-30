@@ -680,13 +680,13 @@ class TestSymbolAuctionEngine:
                 is_trend_extension=True,
             )
         )
-        eng_tr.on_1m_bar(_bar(10, "104.0", "105.5", "104.0", "105.5", 50))
-        eng_tr.on_1m_bar(_bar(11, "105.5", "105.5", "104.5", "105.0", 50))  # pullback = 104.5
-        eng_tr.on_1m_bar(_bar(12, "105.0", "107.0", "105.0", "106.5", 80))  # new high -> trail 104
+        eng_tr.on_1m_bar(_bar(10, "104.0", "105.5", "104.0", "105.5", 50))  # BE -> 104.0
+        eng_tr.on_1m_bar(_bar(11, "105.5", "105.5", "105.0", "105.5", 50))  # pullback = 105.0
+        eng_tr.on_1m_bar(_bar(12, "105.5", "107.0", "105.5", "106.5", 80))  # trail -> 104.5
         assert eng_tr.position is not None
-        assert eng_tr.position.trailing_stop_price == Decimal("104.0")
-        assert eng_tr.position.stop_price == Decimal("104.0")
-        stop_evs = eng_tr.on_trade(_trade(13, "104.0", 5, bid="103.5", ask="104.0"))
+        assert eng_tr.position.trailing_stop_price == Decimal("104.5")
+        assert eng_tr.position.stop_price == Decimal("104.5")
+        stop_evs = eng_tr.on_trade(_trade(13, "104.5", 5, bid="104.0", ask="104.5"))
         assert [e.event_type for e in stop_evs] == [SignalEventType.TRAILING_STOP]
         assert eng_tr.position is None
 
@@ -761,3 +761,158 @@ class TestSymbolAuctionEngine:
         e1.on_5m_bar(_bar(10, "104.5", "105.5", "104.0", "105.0", 100, timeframe=5))
         e2.on_5m_bar(_bar(10, "104.5", "104.5", "95.0", "95.0", 5000, timeframe=5))
         assert e1.state != e2.state or e1.current_cvd != e2.current_cvd
+
+    def test_move_to_be_emits_and_sets_cost_adjusted_be_for_long_and_short(self) -> None:
+        prior = _make_prior_profile("100.0", "101.0", "102.0")
+
+        # LONG: MOVE_TO_BE must emit and apply cost_adjusted_be (104.5), not entry (104.0)
+        eng_long = SymbolAuctionEngine("2330", prior_profile=prior, prior_pocs=[Decimal("108.0")])
+        eng_long.confirm_position_opened(
+            ActivePositionPlan(
+                side=TradeSide.LONG,
+                entry_price=Decimal("104.0"),
+                stop_price=Decimal("103.0"),
+                initial_stop_price=Decimal("103.0"),
+                retest_extreme=Decimal("105.0"),
+                target_poc=Decimal("108.0"),
+                is_trend_extension=False,
+                cost_adjusted_be=Decimal("104.5"),
+            )
+        )
+        be_long = eng_long.on_trade(_trade(10, "105.5", 5, bid="105.0", ask="105.5"))
+        assert [e.event_type for e in be_long] == [SignalEventType.MOVE_TO_BE]
+        assert be_long[0].stop_price == Decimal("104.5")
+        assert eng_long.position is not None
+        assert eng_long.position.stop_price == Decimal("104.5")
+        assert eng_long.position.moved_to_be is True
+
+        # SHORT: MOVE_TO_BE must emit and apply cost_adjusted_be (103.5), not entry (104.0)
+        eng_short = SymbolAuctionEngine("2330", prior_profile=prior, prior_pocs=[Decimal("98.0")])
+        eng_short.confirm_position_opened(
+            ActivePositionPlan(
+                side=TradeSide.SHORT,
+                entry_price=Decimal("104.0"),
+                stop_price=Decimal("105.0"),
+                initial_stop_price=Decimal("105.0"),
+                retest_extreme=Decimal("103.0"),
+                target_poc=Decimal("98.0"),
+                is_trend_extension=False,
+                cost_adjusted_be=Decimal("103.5"),
+            )
+        )
+        be_short = eng_short.on_trade(_trade(10, "102.5", 5, bid="102.5", ask="103.0"))
+        assert [e.event_type for e in be_short] == [SignalEventType.MOVE_TO_BE]
+        assert be_short[0].stop_price == Decimal("103.5")
+        assert eng_short.position is not None
+        assert eng_short.position.stop_price == Decimal("103.5")
+        assert eng_short.position.moved_to_be is True
+
+    def test_entry_trigger_blocked_when_cvd_flips_against_trade_long_and_short(self) -> None:
+        # LONG: CVD flips negative during LVN retest and stays negative after buy outlier
+        prior_long = _make_prior_profile("99.0", "100.5", "102.0")
+        eng_long = SymbolAuctionEngine(
+            symbol="2330",
+            prior_profile=prior_long,
+            prior_pocs=[Decimal("100.5"), Decimal("106.0")],
+            orderflow_mode=OrderflowMode.TICK_AGGRESSOR,
+            lvn_proximity_ticks=1,
+        )
+        _seed_tick_baseline(eng_long, minute=1)
+        eng_long.on_5m_bar(_bar(5, "101.5", "103.0", "101.5", "102.5", 100, timeframe=5))
+        _build_impulse_1m_bars_with_lvn(eng_long, start_min=6)
+        eng_long.on_5m_bar(_bar(10, "102.5", "105.0", "102.5", "104.5", 200, timeframe=5))
+
+        # Heavy counter-trend SELL prints flip CVD strongly negative while preserving LVN retest
+        eng_long.on_trade(_trade(11, "103.5", 50, second=0, bid="103.5", ask="104.0"))
+        for i in range(60):
+            eng_long.on_trade(
+                _trade(11, "103.5", 10, second=1 + (i % 50), bid="103.5", ask="104.0")
+            )
+        assert eng_long.current_cvd < 0
+        # Outlier BUY print (200 lots > P99 & Z>=3.5) leaves CVD still negative (< 0)
+        eng_long.on_trade(_trade(11, "104.0", 200, second=58, bid="103.5", ask="104.0"))
+        assert eng_long._retest_big_trade is not None
+        assert eng_long.current_cvd < 0
+        # Full-body confirmation candle closing above LVN must NOT trigger with negative CVD
+        assert eng_long.on_1m_bar(_bar(11, "103.5", "105.0", "103.5", "105.0", 200)) == []
+
+        # SHORT: CVD flips positive during LVN retest in BAR_PROXY mode
+        prior_short = _make_prior_profile("104.0", "105.5", "107.0")
+        eng_short = SymbolAuctionEngine(
+            symbol="2330",
+            prior_profile=prior_short,
+            prior_pocs=[Decimal("99.0"), Decimal("105.5")],
+            allow_short=True,
+            can_day_trade=True,
+            orderflow_mode=OrderflowMode.BAR_PROXY,
+            lvn_proximity_ticks=1,
+        )
+        eng_short.on_5m_bar(_bar(5, "104.5", "104.5", "103.0", "103.0", 150, timeframe=5))
+        for i in range(20):
+            if i < 9:
+                eng_short.on_1m_bar(_bar(6 + i, "104.0", "104.0", "103.0", "103.5", 50 + (i % 5)))
+            elif i == 9:
+                eng_short.on_1m_bar(_bar(6 + i, "102.5", "102.5", "102.5", "102.5", 2))
+            else:
+                eng_short.on_1m_bar(_bar(6 + i, "102.0", "102.0", "101.0", "101.5", 50 + (i % 5)))
+        eng_short.on_5m_bar(_bar(30, "103.0", "103.0", "101.0", "101.5", 200, timeframe=5))
+        # Build strong positive CVD via repeated small bullish bars below LVN? Wait: use retest
+        # bars at 102.0..102.5 closing at 102.5 (high) so delta = +vol without breaking LVN.
+        for i in range(20):
+            eng_short.on_1m_bar(_bar(31 + i, "102.0", "102.5", "102.0", "102.5", 60))
+        assert eng_short.current_cvd > 0
+        # Outlier SELL full-body bar (500 lots) still leaves CVD positive (+1200 - 150 - 500 > 0)
+        ev_short = eng_short.on_1m_bar(_bar(51, "102.5", "102.5", "101.5", "101.5", 500))
+        assert eng_short.current_cvd > 0
+        assert [e for e in ev_short if e.event_type == SignalEventType.ENTRY_TRIGGER] == []
+
+    def test_trailing_stop_not_triggered_by_same_bar_new_high_and_low(self) -> None:
+        prior = _make_prior_profile("100.0", "101.0", "102.0")
+
+        # LONG: bar making new high + low pullback below newly raised stop must stay open
+        eng_long = SymbolAuctionEngine("2330", prior_profile=prior)
+        eng_long.confirm_position_opened(
+            ActivePositionPlan(
+                side=TradeSide.LONG,
+                entry_price=Decimal("104.0"),
+                stop_price=Decimal("103.0"),
+                initial_stop_price=Decimal("103.0"),
+                retest_extreme=Decimal("108.0"),
+                target_poc=None,
+                is_trend_extension=True,
+            )
+        )
+        eng_long.on_1m_bar(_bar(10, "104.0", "106.0", "104.0", "106.0", 50))
+        eng_long.on_1m_bar(_bar(11, "105.5", "105.5", "105.0", "105.0", 50))  # pullback = 105.0
+        # Bar 12: high=107.0 raises stop to 104.5, low=104.0 (> prior 103.0, < new 104.5)
+        evs_long = eng_long.on_1m_bar(_bar(12, "105.0", "107.0", "104.0", "106.5", 80))
+        assert evs_long == []
+        assert eng_long.position is not None
+        assert eng_long.position.trailing_stop_price == Decimal("104.5")
+        assert eng_long.position.stop_price == Decimal("104.5")
+        # Subsequent bar hitting 104.5 triggers TRAILING_STOP
+        hit_long = eng_long.on_1m_bar(_bar(13, "106.0", "106.0", "104.5", "104.5", 50))
+        assert [e.event_type for e in hit_long] == [SignalEventType.TRAILING_STOP]
+        assert hit_long[0].price == Decimal("104.5")
+
+        # SHORT: bar making new low + high pullback above newly lowered stop must stay open
+        eng_short = SymbolAuctionEngine("2330", prior_profile=prior)
+        eng_short.confirm_position_opened(
+            ActivePositionPlan(
+                side=TradeSide.SHORT,
+                entry_price=Decimal("104.0"),
+                stop_price=Decimal("105.0"),
+                initial_stop_price=Decimal("105.0"),
+                retest_extreme=Decimal("100.0"),
+                target_poc=None,
+                is_trend_extension=True,
+            )
+        )
+        eng_short.on_1m_bar(_bar(10, "104.0", "104.0", "102.0", "102.0", 50))
+        eng_short.on_1m_bar(_bar(11, "102.5", "103.0", "102.5", "103.0", 50))  # pullback = 103.0
+        # Bar 12: low=101.0 lowers stop to 103.5, high=104.0 (< prior 105.0, > new 103.5)
+        evs_short = eng_short.on_1m_bar(_bar(12, "103.0", "104.0", "101.0", "101.5", 80))
+        assert evs_short == []
+        assert eng_short.position is not None
+        assert eng_short.position.trailing_stop_price == Decimal("103.5")
+        assert eng_short.position.stop_price == Decimal("103.5")

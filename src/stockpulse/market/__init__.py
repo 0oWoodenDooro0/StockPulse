@@ -15,6 +15,7 @@ from stockpulse.market.fugle import (
     TokenBucketRateLimiter,
 )
 from stockpulse.market.models import (
+    SESSION_MARKER_SERIAL,
     AggressorSide,
     CandleBar,
     OrderflowMode,
@@ -42,6 +43,7 @@ __all__ = [
     "OrderflowMode",
     "REGULAR_CLOSE_TIME",
     "REGULAR_OPEN_TIME",
+    "SESSION_MARKER_SERIAL",
     "SessionPhase",
     "TAIPEI_TZ",
     "TWSessionCalendar",

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -100,9 +101,9 @@ def test_trade_pnl_long_and_short_worked_examples() -> None:
         lambda: calculate_trade_pnl(TradeSide.LONG, Decimal("NaN"), Decimal("11"), 1000),
     ],
 )
-def test_fee_and_pnl_reject_invalid_inputs(bad_call: object) -> None:
+def test_fee_and_pnl_reject_invalid_inputs(bad_call: Callable[[], object]) -> None:
     with pytest.raises(ValueError):
-        bad_call()  # type: ignore[operator]
+        bad_call()
 
 
 @pytest.mark.parametrize(

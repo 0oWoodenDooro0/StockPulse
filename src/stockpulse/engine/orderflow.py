@@ -9,9 +9,14 @@ import numpy as np
 from pydantic import BaseModel, ConfigDict
 
 from stockpulse.config import normalize_tw_symbol
-from stockpulse.market.models import AggressorSide, CandleBar, TradePrint, TradeSide
+from stockpulse.market.models import (
+    SESSION_MARKER_SERIAL,
+    AggressorSide,
+    CandleBar,
+    TradePrint,
+    TradeSide,
+)
 
-_CLOSING_AUCTION_SERIAL = 99999999
 _MAD_CONSISTENCY_CONSTANT = 0.6745
 
 
@@ -126,7 +131,7 @@ class OrderflowTracker:
 
     def ingest_trade(self, trade: TradePrint) -> BigTradeEvent | None:
         """Ingest one trade print, updating CVD and returning an event if statistically outlier."""
-        if trade.is_trial or trade.serial == _CLOSING_AUCTION_SERIAL:
+        if trade.is_trial or trade.serial == SESSION_MARKER_SERIAL:
             return None
 
         aggressor = classify_aggressor(trade.price, trade.bid, trade.ask, self.prev_price)

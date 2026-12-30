@@ -8,6 +8,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from stockpulse.config import normalize_tw_symbol
 
+SESSION_MARKER_SERIAL = 99999999
+
 
 class TradeSide(StrEnum):
     LONG = "LONG"

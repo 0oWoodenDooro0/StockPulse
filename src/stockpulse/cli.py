@@ -10,7 +10,7 @@ from rich.console import Console
 from rich.table import Table
 
 from stockpulse.backtest import BacktestRunner
-from stockpulse.config import AppSettings, normalize_tw_symbol
+from stockpulse.config import AppSettings, dedupe_tw_symbols, normalize_tw_symbol
 from stockpulse.journal import IntradayJournal
 from stockpulse.market.calendar import TAIPEI_TZ, TWSessionCalendar
 from stockpulse.market.fugle import FugleRestClient, FugleStreamClient
@@ -42,14 +42,7 @@ def _configure_logging() -> None:
 
 def _resolve_symbols(raw_symbols: list[str] | None, settings: AppSettings) -> list[str]:
     source = raw_symbols if raw_symbols else settings.symbol_list
-    seen: set[str] = set()
-    resolved: list[str] = []
-    for raw in source:
-        sym = normalize_tw_symbol(raw)
-        if sym not in seen:
-            seen.add(sym)
-            resolved.append(sym)
-    return resolved
+    return dedupe_tw_symbols(source)
 
 
 def _require_api_key(settings: AppSettings) -> None:
@@ -309,6 +302,7 @@ def backtest(
         else "N/A"
     )
     table.add_row("Profit Factor", pf)
+    table.add_row("Expectancy", f"{report.summary.expectancy.quantize(Decimal('0.01'))} TWD")
     table.add_row("Max Drawdown", f"{report.summary.max_drawdown} TWD")
     table.add_row("Daily Halts", str(report.daily_halts))
     console.print(table)
