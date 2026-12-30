@@ -488,6 +488,73 @@ def _process_live_events(
     return halted_notified
 
 
+def _process_live_trade_step(
+    trade: TradePrint,
+    *,
+    aggregator: LocalBarAggregator,
+    meta_by_symbol: dict[str, TickerMeta],
+    engines: dict[str, SymbolAuctionEngine],
+    open_trades: dict[str, _OpenLiveTrade],
+    emitted_events: list[SignalEvent],
+    risk_engine: IntradayRiskEngine,
+    journal: IntradayJournal,
+    notifier: DiscordNotifier,
+    settings: AppSettings,
+    dry_run: bool,
+    aggressive_profit_roll: bool,
+    halted_notified: bool,
+) -> bool:
+    """Ingest one live trade print into aggregator + engine and dispatch resulting events."""
+    engine = engines.get(trade.symbol)
+    if engine is None:
+        return halted_notified
+
+    completed_bars = sorted(
+        aggregator.ingest(trade),
+        key=lambda b: (
+            b.timestamp + timedelta(minutes=b.timeframe_minutes),
+            b.timeframe_minutes,
+        ),
+    )
+    for bar in completed_bars:
+        bar_events = (
+            engine.on_1m_bar(bar) if bar.timeframe_minutes == 1 else engine.on_5m_bar(bar)
+        )
+        if bar_events:
+            halted_notified = _process_live_events(
+                bar_events,
+                meta_by_symbol=meta_by_symbol,
+                engines=engines,
+                open_trades=open_trades,
+                emitted_events=emitted_events,
+                risk_engine=risk_engine,
+                journal=journal,
+                notifier=notifier,
+                settings=settings,
+                dry_run=dry_run,
+                aggressive_profit_roll=aggressive_profit_roll,
+                halted_notified=halted_notified,
+            )
+
+    trade_events = engine.on_trade(trade)
+    if trade_events:
+        halted_notified = _process_live_events(
+            trade_events,
+            meta_by_symbol=meta_by_symbol,
+            engines=engines,
+            open_trades=open_trades,
+            emitted_events=emitted_events,
+            risk_engine=risk_engine,
+            journal=journal,
+            notifier=notifier,
+            settings=settings,
+            dry_run=dry_run,
+            aggressive_profit_roll=aggressive_profit_roll,
+            halted_notified=halted_notified,
+        )
+    return halted_notified
+
+
 async def run_watch(
     symbols: Sequence[str],
     *,
@@ -542,49 +609,21 @@ async def run_watch(
             journal.upsert_daily_session(risk_engine.state)
             halted_notified = False
 
-        completed_bars = sorted(
-            aggregator.ingest(trade),
-            key=lambda b: (
-                b.timestamp + timedelta(minutes=b.timeframe_minutes),
-                b.timeframe_minutes,
-            ),
+        halted_notified = _process_live_trade_step(
+            trade,
+            aggregator=aggregator,
+            meta_by_symbol=meta_by_symbol,
+            engines=engines,
+            open_trades=open_trades,
+            emitted_events=emitted_events,
+            risk_engine=risk_engine,
+            journal=journal,
+            notifier=notifier,
+            settings=settings,
+            dry_run=dry_run,
+            aggressive_profit_roll=aggressive_profit_roll,
+            halted_notified=halted_notified,
         )
-        for bar in completed_bars:
-            bar_events = (
-                engine.on_1m_bar(bar) if bar.timeframe_minutes == 1 else engine.on_5m_bar(bar)
-            )
-            if bar_events:
-                halted_notified = _process_live_events(
-                    bar_events,
-                    meta_by_symbol=meta_by_symbol,
-                    engines=engines,
-                    open_trades=open_trades,
-                    emitted_events=emitted_events,
-                    risk_engine=risk_engine,
-                    journal=journal,
-                    notifier=notifier,
-                    settings=settings,
-                    dry_run=dry_run,
-                    aggressive_profit_roll=aggressive_profit_roll,
-                    halted_notified=halted_notified,
-                )
-
-        trade_events = engine.on_trade(trade)
-        if trade_events:
-            halted_notified = _process_live_events(
-                trade_events,
-                meta_by_symbol=meta_by_symbol,
-                engines=engines,
-                open_trades=open_trades,
-                emitted_events=emitted_events,
-                risk_engine=risk_engine,
-                journal=journal,
-                notifier=notifier,
-                settings=settings,
-                dry_run=dry_run,
-                aggressive_profit_roll=aggressive_profit_roll,
-                halted_notified=halted_notified,
-            )
 
         if max_events is not None and len(emitted_events) >= max_events:
             break

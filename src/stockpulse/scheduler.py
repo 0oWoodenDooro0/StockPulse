@@ -6,7 +6,7 @@ import logging
 from collections import Counter
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from decimal import Decimal
 
 from stockpulse.config import AppSettings
@@ -19,6 +19,7 @@ from stockpulse.risk.engine import DailySessionRiskState, IntradayRiskEngine
 from stockpulse.runner import (
     _OpenLiveTrade,
     _process_live_events,
+    _process_live_trade_step,
     _RestClientProtocol,
     _StreamClientProtocol,
     bootstrap_watch_session,
@@ -376,56 +377,24 @@ async def run_trading_session(
                         break
 
                     stream_backoff = _INITIAL_BACKOFF_SECONDS
-                    engine = engines.get(trade.symbol)
-                    if engine is None:
+                    if trade.symbol not in engines:
                         continue
                     last_prices[trade.symbol] = trade.price
-
-                    completed_bars = sorted(
-                        aggregator.ingest(trade),
-                        key=lambda b: (
-                            b.timestamp + timedelta(minutes=b.timeframe_minutes),
-                            b.timeframe_minutes,
-                        ),
+                    halted_notified = _process_live_trade_step(
+                        trade,
+                        aggregator=aggregator,
+                        meta_by_symbol=meta_by_symbol,
+                        engines=engines,
+                        open_trades=open_trades,
+                        emitted_events=emitted_events,
+                        risk_engine=risk_engine,
+                        journal=journal,
+                        notifier=notifier,
+                        settings=settings,
+                        dry_run=dry_run,
+                        aggressive_profit_roll=aggressive_profit_roll,
+                        halted_notified=halted_notified,
                     )
-                    for bar in completed_bars:
-                        bar_events = (
-                            engine.on_1m_bar(bar)
-                            if bar.timeframe_minutes == 1
-                            else engine.on_5m_bar(bar)
-                        )
-                        if bar_events:
-                            halted_notified = _process_live_events(
-                                bar_events,
-                                meta_by_symbol=meta_by_symbol,
-                                engines=engines,
-                                open_trades=open_trades,
-                                emitted_events=emitted_events,
-                                risk_engine=risk_engine,
-                                journal=journal,
-                                notifier=notifier,
-                                settings=settings,
-                                dry_run=dry_run,
-                                aggressive_profit_roll=aggressive_profit_roll,
-                                halted_notified=halted_notified,
-                            )
-
-                    trade_events = engine.on_trade(trade)
-                    if trade_events:
-                        halted_notified = _process_live_events(
-                            trade_events,
-                            meta_by_symbol=meta_by_symbol,
-                            engines=engines,
-                            open_trades=open_trades,
-                            emitted_events=emitted_events,
-                            risk_engine=risk_engine,
-                            journal=journal,
-                            notifier=notifier,
-                            settings=settings,
-                            dry_run=dry_run,
-                            aggressive_profit_roll=aggressive_profit_roll,
-                            halted_notified=halted_notified,
-                        )
                     continue
 
                 # Deadline fired while waiting for next trade; enforce EOD flatten or close.
@@ -461,7 +430,25 @@ async def run_trading_session(
                     level="ERROR",
                     fields=[
                         ("交易日期", window.trade_date.isoformat()),
-                        ("原因", f"{type(stream_error).__name__}: {stream_error}"),
+                        ("原因", type(stream_error).__name__),
+                        ("下次重試", f"{int(stream_backoff)} 秒後"),
+                    ],
+                ),
+                dry_run=dry_run,
+            )
+        elif stream_ended_cleanly:
+            logger.warning(
+                "status=DEGRADED supervisor_stream trade_date=%s cause=premature_stream_eof",
+                window.trade_date.isoformat(),
+            )
+            notifier.send_payload(
+                notifier.format_system_alert_embed(
+                    "WebSocket 串流提前結束",
+                    "盤中即時成交串流於收盤前關閉，將於退避後自動重新連線。",
+                    level="WARNING",
+                    fields=[
+                        ("交易日期", window.trade_date.isoformat()),
+                        ("原因", "premature_stream_eof"),
                         ("下次重試", f"{int(stream_backoff)} 秒後"),
                     ],
                 ),

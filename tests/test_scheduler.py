@@ -117,7 +117,8 @@ def test_discord_lifecycle_embeds_session_start_eod_summary_and_system_alert() -
     eod_embed = eod_payload["embeds"][0]
     assert "2026-01-05" in eod_embed["title"]
     eod_text = str(eod_embed["fields"])
-    assert "7674" in eod_text or "4250" in eod_text
+    assert "7674" in eod_text
+    assert "4250" in eod_text
     assert "OUT_OF_BALANCE" in eod_text
 
     alert_payload = notifier.format_system_alert_embed(
@@ -514,8 +515,9 @@ async def test_run_serve_recovers_from_stream_error_and_bootstrap_failure_with_a
         {"2330": _prior_5m_bars("2330", date(2026, 1, 2))},
         fail_first_n=1,
     )
+    secret_token = "SuperSecretApiKey12345"
     stream = _FakeStream(
-        prints_by_call=[ConnectionError("ws dropped"), []],
+        prints_by_call=[ConnectionError(f"ws dropped token={secret_token}"), []],
         clock=clock,
         hold_open_after_prints=True,
     )
@@ -547,7 +549,56 @@ async def test_run_serve_recovers_from_stream_error_and_bootstrap_failure_with_a
     assert any("系統告警" in t and "串流" in t for t in titles)
     assert any("盤前就緒" in t for t in titles)
     assert any("盤後摘要" in t for t in titles)
+    assert all(secret_token not in str(p) for p in notifier.sent)
     assert any("status=DEGRADED" in rec.message for rec in caplog.records)
+
+
+async def test_run_serve_alerts_and_reconnects_on_premature_clean_stream_close(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from stockpulse.scheduler import run_serve
+
+    clock = _FakeClock(datetime(2026, 1, 5, 9, 10, tzinfo=TAIPEI_TZ))
+    rest = _FakeRest(_meta_2330(), {"2330": _prior_5m_bars("2330", date(2026, 1, 2))})
+
+    class _PrematureThenHoldStream(_FakeStream):
+        async def stream_trades(self, symbols, *, max_reconnects: int = 3):
+            self.validate_symbols(symbols)
+            idx = self.connect_calls
+            self.connect_calls += 1
+            if idx == 0:
+                return
+                yield  # pragma: no cover
+            await asyncio.Future()
+
+    stream = _PrematureThenHoldStream(prints_by_call=[], clock=clock)
+    settings = AppSettings(account_equity=Decimal("1000000"), data_dir=tmp_path)
+    notifier = _RecordingNotifier()
+
+    with (
+        caplog.at_level(logging.WARNING),
+        IntradayJournal(tmp_path / "journal.db") as journal,
+    ):
+        summaries = await run_serve(
+            ["2330"],
+            settings=settings,
+            rest_client=rest,
+            stream_client=stream,
+            calendar=TWSessionCalendar(),
+            journal=journal,
+            notifier=notifier,
+            once=True,
+            clock=clock,
+            sleep=clock.sleep,
+        )
+
+    assert len(summaries) == 1
+    assert summaries[0].completed_session is True
+    assert stream.connect_calls == 2
+    titles = [p["embeds"][0]["title"] for p in notifier.sent]
+    assert any("系統告警" in t and "提前結束" in t for t in titles)
+    assert any("premature_stream_eof" in rec.message for rec in caplog.records)
 
 
 async def test_run_serve_graceful_stop_does_not_emit_fake_eod_summary(tmp_path: Path) -> None:
