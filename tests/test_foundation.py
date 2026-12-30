@@ -38,6 +38,20 @@ class TestAppSettings:
         ]
         assert yaml_files == []
 
+    def test_env_example_keys_match_app_settings(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        env_example = repo_root / ".env.example"
+        assert env_example.exists()
+        documented_fields: set[str] = set()
+        for raw_line in env_example.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key = line.split("=", 1)[0].strip()
+            assert key.startswith("STOCKPULSE_"), f"Unexpected non-prefixed env key: {key!r}"
+            documented_fields.add(key.removeprefix("STOCKPULSE_").lower())
+        assert documented_fields == set(AppSettings.model_fields.keys())
+
     def test_defaults_and_symbol_normalization(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("STOCKPULSE_SYMBOLS", " 2330, 2317 , 2330, 00631l ")
         monkeypatch.setenv("STOCKPULSE_ACCOUNT_EQUITY", "2500000")
