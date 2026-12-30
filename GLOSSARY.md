@@ -1,14 +1,93 @@
-# Domain Glossary — StockPulse
+# StockPulse
 
-| Term | Definition |
-| --- | --- |
-| **Market** | Exchange jurisdiction: `TW` (Taiwan TWSE/TPEx, `Asia/Taipei`, `XTAI`, currency `TWD`) or `US` (NYSE/NASDAQ, `America/New_York`, `XNYS`, currency `USD`). |
-| **Post-Open Window** | Exactly 1 hour after regular market open: `10:00 Asia/Taipei` for `TW` and `10:30 America/New_York` for `US` (automatically adjusted for US Daylight Saving Time). |
-| **Watchlist** | User-configured set of TW and US symbols (~10–30 tickers) monitored daily during the Post-Open Window. |
-| **Holding Position** | An active long equity position in a single `(market, symbol)` tracked in exact shares (`股`), moving weighted average cost (`avg_cost`), cumulative cost basis (`total_cost`), optional `peak_price` for trailing stop tracking, and `currency`. |
-| **Moving Weighted Average Cost** | Cost basis rule: `BUY` adds `shares * price + fee` to `total_cost` and divides by new `shares`; `SELL` removes `(total_cost * sell_shares) / shares` proportionally, and full exit removes the holding from `PortfolioConfig.holdings` (resetting `total_cost = 0` and `avg_cost = 0`). |
-| **Intraday Snapshot** | Standardized 1-hour post-open market observation containing `prev_close`, `open_price`, `price_1h`, `high_1h`, `low_1h`, `volume_1h` (strictly in shares / `股` across all sources), `gap_from_prev_close_pct`, `change_from_open_pct`, and `as_of` timestamp. |
-| **Risk Guardrail** | Deterministic rule evaluated before Gemini synthesis (`STOP_LOSS_BREACHED`, `TRAILING_STOP_HIT`, `OVERWEIGHT`). When `STOP_LOSS_BREACHED` or `OVERWEIGHT` is active, `forbid_add` is `True` and any LLM `ADD` action is rejected/overridden. |
-| **Storage Backend** | Swappable persistence boundary (`LocalStorage` or `GcsStorage`) used for configs, cached data, model artifacts, and prediction journal syncing. |
-| **Walk-Forward Validation** | Expanding or rolling chronological train/validation split where all preprocessing fits strictly on past folds to prevent look-ahead bias. |
-| **Prediction Journal** | SQLite ledger recording daily post-open predictions and recommendations, auto-backfilling 1-day and 5-day actual returns to detect model drift. |
+Taiwan equity (`XTAI`) short-term intraday analysis and risk management system built on Auction Market Theory, Volume Profile, and real-time Orderflow leading information.
+
+## Auction Market & Volume Profile
+
+**Balance**:
+A market state in which buyers and sellers agree on fair value and price rotates inside the prior session's Value Area; no trades are initiated in this state.
+_Avoid_: Consolidation, sideways noise
+
+**Out of Balance**:
+A market state in which a completed 5-minute bar closes decisively outside the prior session's Value Area with aligned Cumulative Volume Delta, establishing directional bias.
+_Avoid_: Imbalance breakout, trend mode
+
+**Volume Profile**:
+A histogram mapping traded volume across discrete Taiwan Tick Size price levels over a fixed time range.
+_Avoid_: Price histogram, volume by time
+
+**Point of Control (POC)**:
+The single price level with the highest traded volume inside a Volume Profile, serving as the primary take-profit target when an untouched prior-balance POC lies ahead of entry.
+_Avoid_: Volume peak, fair price
+
+**Value Area (VA)**:
+The contiguous price range (`VAL` to `VAH`) around the POC that encompasses 70% (one standard deviation) of a Volume Profile's total volume.
+_Avoid_: Value zone, trading range
+
+**Impulse**:
+The directional price move launching out of Balance from its origin bar at the Value Area boundary to its current swing extreme.
+_Avoid_: Breakout leg, rally wave
+
+**Low Volume Node (LVN)**:
+An objective local volume trough strictly inside an Impulse Volume Profile whose bin volume lies at or below the lower quartile (`Q1`) of active bins, marking the expected Break-and-Retest reaction location.
+_Avoid_: Volume gap, support/resistance zone
+
+## Orderflow & Leading Information
+
+**Leading Information**:
+Real-time volume distribution, aggressor-side orderflow, and live candle structure that reveal institutional participation before lagging oscillators react.
+_Avoid_: Technical indicators, RSI, MACD, moving averages
+
+**Aggressor Side**:
+The market-order side initiating a trade, classified from live bid/ask quotes (`price >= ask` as buy aggressor, `price <= bid` as sell aggressor, with tick-rule fallback when quotes are absent).
+_Avoid_: Trade color, buyer/seller guess
+
+**Cumulative Volume Delta (CVD)**:
+The running session sum of buy-aggressor volume minus sell-aggressor volume, measuring net directional control.
+_Avoid_: Net volume, OBV
+
+**Outlier Big Trade**:
+A single non-trial print whose volume is a statistical outlier relative to the symbol's own observed print-size distribution (meeting both the 99th percentile and robust log-MAD modified Z-score criteria).
+_Avoid_: Whale order, fixed-lot block, subjective NTD threshold
+
+**Absorption**:
+An effort-versus-result divergence at an LVN retest in which net counter-trend aggressive flow fails to close price beyond the LVN, immediately followed by a pro-trend Outlier Big Trade.
+_Avoid_: Bounce, support hold
+
+**Full-Body Confirmation Candle**:
+A completed 1-minute candle whose real body strictly exceeds its combined upper and lower wicks (`|close - open| > (high - low) - |close - open|`) and closes on the pro-trend side of the LVN.
+_Avoid_: Strong candle, marubozu guess
+
+## Execution & Taiwan Microstructure
+
+**Direction → Location → Trigger Model**:
+The deterministic three-stage intraday workflow: 5-minute Out of Balance (`Direction`), Impulse LVN alert (`Location`), and 1-minute Break-and-Retest Absorption plus Outlier Big Trade plus Full-Body Confirmation (`Trigger`).
+_Avoid_: Strategy, signal indicator
+
+**Taiwan Tick Size**:
+The statutory TWSE/TPEx tiered minimum price increment (`0.01`, `0.05`, `0.1`, `0.5`, `1.0`, `5.0` TWD by price band) to which all profile bins, stops, break-even prices, and targets align.
+_Avoid_: Price step, pip
+
+**Board Lot**:
+The standard Taiwan regular-session equity trading unit of `1,000` shares (`張`).
+_Avoid_: Contract, share lot
+
+**Intraday Session**:
+Regular Taiwan equity trading hours (`09:00`–`13:30 Asia/Taipei` on `XTAI` trading days), excluding `isTrial` opening/closing auction prints and enforcing a mandatory pre-close flatten window (`13:15`) with zero overnight positions.
+_Avoid_: Market hours, daily window
+
+**Daily Reset & Profit Rolling**:
+An intraday capital-protection model that resets realized PnL to zero every trading day, caps base per-trade risk at `0.25%` of account equity, halts all entries at a `2.0%` daily max loss, and restricts post-profit aggressive risk to realized intraday profit so worst-case daily outcome remains break-even.
+_Avoid_: Position sizing, daily budget
+
+**Cost-Adjusted Break-Even**:
+The protective stop level moved to immediately after price breaks the retest swing extreme, offset outward by statutory Taiwan brokerage commission and `0.15%` day-trade securities transaction tax and rounded to the next protective Taiwan Tick Size.
+_Avoid_: Entry price stop, zero-cost BE
+
+**Trend Extension Day**:
+An intraday regime with either no untouched prior-balance POC ahead of entry or a session price range exceeding twice the prior session's Value Area width (`2 × (VAH - VAL)`), switching exit management from POC take-profit to a structural trailing stop.
+_Avoid_: Big trend day, 5% move day
+
+**Intraday Trade Journal**:
+The local SQLite ledger recording daily session resets, state-machine events, simulated or executed trades, realized PnL, and backtest performance metrics.
+_Avoid_: Portfolio file, prediction log
