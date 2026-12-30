@@ -119,7 +119,29 @@ def _resolve_strategy_mode(raw_mode: str | None, settings: AppSettings) -> AppSe
             err=True,
         )
         raise typer.Exit(code=1) from exc
-    return settings.model_copy(update={"strategy_mode": resolved})
+    updates: dict[str, object] = {"strategy_mode": resolved}
+    if resolved is StrategyMode.SWING and "allow_odd_lot" not in settings.model_fields_set:
+        updates["allow_odd_lot"] = True
+    return settings.model_copy(update=updates)
+
+
+def _resolve_auto_select(
+    auto_select: bool | None,
+    symbols: list[str] | None,
+    settings: AppSettings,
+) -> bool:
+    """Resolve intraday-only dynamic watchlist selection for ``watch`` and ``serve``."""
+    if auto_select is True and settings.strategy_mode != StrategyMode.INTRADAY:
+        typer.echo(
+            "Error: --auto-select is supported in intraday mode only.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    if settings.strategy_mode != StrategyMode.INTRADAY:
+        return False
+    if auto_select is not None:
+        return auto_select
+    return settings.auto_select_symbols and not symbols
 
 
 def _load_swing_engine(
@@ -648,11 +670,7 @@ def watch(
     """Stream real-time Fugle trades prints (<= 5 symbols) with deterministic risk & alerts."""
     _configure_logging()
     settings = _resolve_strategy_mode(mode, AppSettings())
-    use_auto_select = (
-        auto_select
-        if auto_select is not None
-        else (settings.auto_select_symbols and not symbols)
-    )
+    use_auto_select = _resolve_auto_select(auto_select, symbols, settings)
     try:
         target_symbols = _resolve_symbols(symbols, settings)
     except ValueError as exc:
@@ -704,13 +722,25 @@ def watch(
                 journal.upsert_daily_session(risk_engine.state)
 
         stream_symbols = target_symbols
-        if use_auto_select and settings.candidate_symbol_list:
+        if (
+            use_auto_select
+            and settings.strategy_mode == StrategyMode.INTRADAY
+            and settings.candidate_symbol_list
+        ):
+            equity_for_screen = settings.account_equity
+            if isinstance(risk_engine, IntradayRiskEngine):
+                session_equity = (
+                    risk_engine.state.starting_equity + risk_engine.state.realized_pnl
+                )
+                if session_equity > Decimal("0"):
+                    equity_for_screen = session_equity
             selection = select_daily_symbols(
                 settings.candidate_symbol_list,
                 trade_date=today,
                 settings=settings,
                 rest_client=rest_client,
                 calendar=calendar,
+                equity_override=equity_for_screen,
             )
             if selection.selected_symbols:
                 stream_symbols = selection.selected_symbols
@@ -769,11 +799,7 @@ def serve(
     """Auto-start on XTAI trading days, supervise live stream, and emit lifecycle alerts."""
     _configure_logging()
     settings = _resolve_strategy_mode(mode, AppSettings())
-    use_auto_select = (
-        auto_select
-        if auto_select is not None
-        else (settings.auto_select_symbols and not symbols)
-    )
+    use_auto_select = _resolve_auto_select(auto_select, symbols, settings)
     try:
         target_symbols = _resolve_symbols(symbols, settings)
     except ValueError as exc:

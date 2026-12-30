@@ -1055,3 +1055,41 @@ def test_process_swing_live_events_resyncs_engine_when_exit_rejected(
     assert engine.active_position is not None
     assert engine.active_position.entry_price == Decimal("105")
     assert engine.active_position.stop_price == Decimal("100")
+
+
+def test_cli_swing_mode_preserves_odd_lot_and_skips_intraday_auto_select(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from typer.testing import CliRunner
+
+    from stockpulse.cli import app
+
+    monkeypatch.delenv("STOCKPULSE_ALLOW_ODD_LOT", raising=False)
+    monkeypatch.setenv("STOCKPULSE_FUGLE_API_KEY", "test-key")
+    monkeypatch.setenv("STOCKPULSE_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("STOCKPULSE_SYMBOLS", "2330")
+    monkeypatch.setenv("STOCKPULSE_AUTO_SELECT_SYMBOLS", "true")
+
+    captured: dict[str, object] = {}
+
+    async def _fake_run_serve(symbols, **kwargs):
+        captured["symbols"] = list(symbols)
+        captured["auto_select"] = kwargs["auto_select_symbols"]
+        captured["allow_odd_lot"] = kwargs["settings"].allow_odd_lot
+        return []
+
+    monkeypatch.setattr("stockpulse.cli.run_serve", _fake_run_serve)
+    runner = CliRunner()
+
+    res = runner.invoke(app, ["serve", "--mode", "swing", "--once", "--dry-run"])
+    assert res.exit_code == 0, res.output
+    assert captured["symbols"] == ["2330"]
+    assert captured["auto_select"] is False
+    assert captured["allow_odd_lot"] is True
+
+    # Explicit --auto-select in swing mode is rejected cleanly.
+    bad = runner.invoke(app, ["serve", "--mode", "swing", "--auto-select", "--once"])
+    assert bad.exit_code != 0
+    assert "intraday mode only" in bad.output
+

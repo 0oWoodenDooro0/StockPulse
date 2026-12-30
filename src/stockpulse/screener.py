@@ -90,6 +90,56 @@ def _check_static_eligibility(
     return board_lot_cost, None
 
 
+def _evaluate_prior_bars(
+    *,
+    norm_symbol: str,
+    name: str,
+    reference_price: Decimal,
+    board_lot: int,
+    board_lot_cost: Decimal,
+    can_day_trade: bool,
+    can_buy_day_trade: bool,
+    prior_bars: Sequence[CandleBar],
+    prior_trade_date: date,
+) -> CandidateEvaluation:
+    """Build evaluation from strictly prior-day bars after static checks pass."""
+    # Anti-leakage: strictly accept bars belonging to prior_trade_date only.
+    strict_prior = [
+        bar
+        for bar in prior_bars
+        if bar.timestamp.astimezone(TAIPEI_TZ).date() == prior_trade_date
+    ]
+    profile = build_volume_profile_from_bars(strict_prior)
+    if profile is None or profile.total_volume <= 0:
+        return CandidateEvaluation(
+            symbol=norm_symbol,
+            name=name,
+            reference_price=reference_price,
+            board_lot=board_lot,
+            board_lot_cost=board_lot_cost,
+            can_day_trade=can_day_trade,
+            can_buy_day_trade=can_buy_day_trade,
+            eligible=False,
+            reject_reason="MISSING_PRIOR_VOLUME_PROFILE",
+        )
+
+    prior_turnover = sum((bar.close * Decimal(bar.volume) for bar in strict_prior), _ZERO)
+    prior_volume = sum(bar.volume for bar in strict_prior)
+    return CandidateEvaluation(
+        symbol=norm_symbol,
+        name=name,
+        reference_price=reference_price,
+        board_lot=board_lot,
+        board_lot_cost=board_lot_cost,
+        can_day_trade=can_day_trade,
+        can_buy_day_trade=can_buy_day_trade,
+        prior_turnover=prior_turnover,
+        prior_volume=prior_volume,
+        prior_va_width=profile.va_width,
+        eligible=True,
+    )
+
+
 def evaluate_candidate(
     *,
     symbol: str,
@@ -130,40 +180,16 @@ def evaluate_candidate(
             reject_reason=static_reject,
         )
 
-    # Anti-leakage: strictly accept bars belonging to prior_trade_date only.
-    strict_prior = [
-        bar
-        for bar in prior_bars
-        if bar.timestamp.astimezone(TAIPEI_TZ).date() == prior_trade_date
-    ]
-    profile = build_volume_profile_from_bars(strict_prior)
-    if profile is None or profile.total_volume <= 0:
-        return CandidateEvaluation(
-            symbol=norm_symbol,
-            name=name,
-            reference_price=reference_price,
-            board_lot=board_lot,
-            board_lot_cost=board_lot_cost,
-            can_day_trade=can_day_trade,
-            can_buy_day_trade=can_buy_day_trade,
-            eligible=False,
-            reject_reason="MISSING_PRIOR_VOLUME_PROFILE",
-        )
-
-    prior_turnover = sum((bar.close * Decimal(bar.volume) for bar in strict_prior), _ZERO)
-    prior_volume = sum(bar.volume for bar in strict_prior)
-    return CandidateEvaluation(
-        symbol=norm_symbol,
+    return _evaluate_prior_bars(
+        norm_symbol=norm_symbol,
         name=name,
         reference_price=reference_price,
         board_lot=board_lot,
         board_lot_cost=board_lot_cost,
         can_day_trade=can_day_trade,
         can_buy_day_trade=can_buy_day_trade,
-        prior_turnover=prior_turnover,
-        prior_volume=prior_volume,
-        prior_va_width=profile.va_width,
-        eligible=True,
+        prior_bars=prior_bars,
+        prior_trade_date=prior_trade_date,
     )
 
 
@@ -255,19 +281,16 @@ def select_daily_symbols(
                 sym, prior_day, prior_day, timeframe=5
             )
             evaluations.append(
-                evaluate_candidate(
-                    symbol=sym,
+                _evaluate_prior_bars(
+                    norm_symbol=sym,
                     name=meta.name,
                     reference_price=meta.reference_price,
                     board_lot=meta.board_lot,
+                    board_lot_cost=board_lot_cost,
                     can_day_trade=meta.can_day_trade,
                     can_buy_day_trade=meta.can_buy_day_trade,
                     prior_bars=prior_bars,
                     prior_trade_date=prior_day,
-                    equity_budget=equity_budget,
-                    allow_short=settings.allow_short,
-                    allow_odd_lot=settings.allow_odd_lot,
-                    fee_discount=settings.broker_fee_discount,
                 )
             )
         except Exception as exc:

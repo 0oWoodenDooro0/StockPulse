@@ -106,8 +106,15 @@ class TestAppSettings:
         monkeypatch.setenv("STOCKPULSE_ACCOUNT_EQUITY", "2500000")
         cfg = AppSettings(_env_file=None)
         assert cfg.strategy_mode is StrategyMode.SWING
+        assert cfg.allow_odd_lot is True
         assert cfg.symbol_list == ["2330", "2317", "00631L"]
         assert cfg.account_equity == Decimal("2500000")
+
+        # Explicit STOCKPULSE_ALLOW_ODD_LOT=false still overrides swing's odd-lot default.
+        monkeypatch.setenv("STOCKPULSE_ALLOW_ODD_LOT", "false")
+        cfg_board_swing = AppSettings(_env_file=None)
+        assert cfg_board_swing.strategy_mode is StrategyMode.SWING
+        assert cfg_board_swing.allow_odd_lot is False
 
     @pytest.mark.parametrize("bad", ["", "   ", "2330!", "23 30"])
     def test_normalize_tw_symbol_rejects_invalid(self, bad: str) -> None:

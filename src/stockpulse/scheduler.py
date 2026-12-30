@@ -669,9 +669,18 @@ async def run_serve(
                 break
 
         session_symbols: Sequence[str] = validated
-        if auto_select_symbols and screener_pool:
+        if (
+            auto_select_symbols
+            and settings.strategy_mode == StrategyMode.INTRADAY
+            and screener_pool
+        ):
             today_equity = settings.account_equity
-            if (
+            existing_day = journal.get_daily_session(window.trade_date)
+            if existing_day is not None:
+                persisted_eq = existing_day.starting_equity + existing_day.realized_pnl
+                if persisted_eq > Decimal("0"):
+                    today_equity = persisted_eq
+            elif (
                 isinstance(last_risk_state, DailySessionRiskState)
                 and last_risk_state.trade_date != window.trade_date
             ):

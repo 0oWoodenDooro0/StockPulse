@@ -6,7 +6,7 @@ from decimal import Decimal
 from enum import StrEnum
 from pathlib import Path
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _TW_SYMBOL_RE = re.compile(r"^[0-9A-Z]+$")
@@ -114,6 +114,16 @@ class AppSettings(BaseSettings):
         if not value.is_finite():
             raise ValueError(f"Expected finite Decimal, got {value!r}")
         return value
+
+    @model_validator(mode="after")
+    def _apply_mode_defaults(self) -> AppSettings:
+        """Preserve ADR-0005 odd-lot default in opt-in swing mode unless explicitly overridden."""
+        if (
+            self.strategy_mode is StrategyMode.SWING
+            and "allow_odd_lot" not in self.model_fields_set
+        ):
+            self.allow_odd_lot = True
+        return self
 
     @property
     def symbol_list(self) -> list[str]:
