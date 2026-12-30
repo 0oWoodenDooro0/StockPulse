@@ -348,7 +348,15 @@ def test_backtest_runner_zero_lookahead_bar_proxy_eod_and_journal(
         )
     }
 
-    settings = AppSettings(account_equity=Decimal("1000000"), data_dir=tmp_path)
+    from stockpulse.config import StrategyMode
+
+    settings = AppSettings(
+        strategy_mode=StrategyMode.INTRADAY,
+        account_equity=Decimal("1000000"),
+        allow_short=True,
+        allow_odd_lot=False,
+        data_dir=tmp_path,
+    )
     journal = IntradayJournal(tmp_path / "journal.db")
     runner = BacktestRunner(
         _FakeRestClient(meta, bars_5m, bars_1m),
@@ -395,7 +403,15 @@ def test_backtest_runner_skips_day_without_prior_bars_and_counts_daily_halt(
             can_day_trade=True,
         )
     }
-    settings = AppSettings(account_equity=Decimal("1000000"), data_dir=tmp_path)
+    from stockpulse.config import StrategyMode
+
+    settings = AppSettings(
+        strategy_mode=StrategyMode.INTRADAY,
+        account_equity=Decimal("1000000"),
+        allow_short=True,
+        allow_odd_lot=False,
+        data_dir=tmp_path,
+    )
     runner = BacktestRunner(
         _FakeRestClient(meta, {symbol: []}, {symbol: []}),
         TWSessionCalendar(),
@@ -473,7 +489,15 @@ def test_backtest_runner_enforces_daily_loss_halt_and_moves_cost_adjusted_be(
         )
     )
 
-    settings = AppSettings(account_equity=Decimal("1000000"), data_dir=tmp_path)
+    from stockpulse.config import StrategyMode
+
+    settings = AppSettings(
+        strategy_mode=StrategyMode.INTRADAY,
+        account_equity=Decimal("1000000"),
+        allow_short=True,
+        allow_odd_lot=False,
+        data_dir=tmp_path,
+    )
     runner = BacktestRunner(
         _FakeRestClient(meta, bars_5m, {symbol: bars_1m_list}),
         TWSessionCalendar(),
@@ -572,7 +596,15 @@ def test_backtest_runner_daily_loss_halt_blocks_subsequent_entries(tmp_path: Pat
         )
         minute += 1
 
-    settings = AppSettings(account_equity=Decimal("1000000"), data_dir=tmp_path)
+    from stockpulse.config import StrategyMode
+
+    settings = AppSettings(
+        strategy_mode=StrategyMode.INTRADAY,
+        account_equity=Decimal("1000000"),
+        allow_short=True,
+        allow_odd_lot=False,
+        data_dir=tmp_path,
+    )
     runner = BacktestRunner(
         _FakeRestClient(meta, {symbol: bars_5m_list}, {symbol: bars_1m_list}),
         TWSessionCalendar(),
@@ -623,7 +655,15 @@ def test_backtest_runner_eod_gap_triggers_daily_loss_halt(tmp_path: Path) -> Non
     bars_1m_list.append(
         _bar(symbol, datetime(2026, 1, 5, 13, 15, tzinfo=TAIPEI_TZ), 1, "98", "98", "98", "98", 50)
     )
-    settings = AppSettings(account_equity=Decimal("1000000"), data_dir=tmp_path)
+    from stockpulse.config import StrategyMode
+
+    settings = AppSettings(
+        strategy_mode=StrategyMode.INTRADAY,
+        account_equity=Decimal("1000000"),
+        allow_short=True,
+        allow_odd_lot=False,
+        data_dir=tmp_path,
+    )
     runner = BacktestRunner(
         _FakeRestClient(meta, {symbol: bars_5m_list}, {symbol: bars_1m_list}),
         TWSessionCalendar(),
@@ -757,7 +797,15 @@ def test_run_scan_happy_path_and_degraded_isolation(
         trades,
         errors={"2317": FugleAPIError("rate limited", status_code=429)},
     )
-    settings = AppSettings(account_equity=Decimal("1000000"), data_dir=tmp_path)
+    from stockpulse.config import StrategyMode
+
+    settings = AppSettings(
+        strategy_mode=StrategyMode.INTRADAY,
+        account_equity=Decimal("1000000"),
+        allow_short=True,
+        allow_odd_lot=False,
+        data_dir=tmp_path,
+    )
     notifier = DiscordNotifier()
 
     with caplog.at_level(logging.WARNING):
@@ -796,7 +844,15 @@ async def test_run_watch_rejects_over_five_symbols_before_connecting(tmp_path: P
 
     stream = _FakeStreamClient([])
     rest = _FakeRestClient({}, {})
-    settings = AppSettings(account_equity=Decimal("1000000"), data_dir=tmp_path)
+    from stockpulse.config import StrategyMode
+
+    settings = AppSettings(
+        strategy_mode=StrategyMode.INTRADAY,
+        account_equity=Decimal("1000000"),
+        allow_short=True,
+        allow_odd_lot=False,
+        data_dir=tmp_path,
+    )
     risk = IntradayRiskEngine(settings.account_equity, date(2026, 1, 5))
     journal = IntradayJournal(tmp_path / "journal.db")
     notifier = DiscordNotifier()
@@ -960,7 +1016,15 @@ async def test_run_watch_full_flow_direction_lvn_trigger_be_poc_tp(tmp_path: Pat
 
     stream = _FakeStreamClient(prints)
     rest = _FakeRestClient(meta, bars_5m)
-    settings = AppSettings(account_equity=Decimal("1000000"), data_dir=tmp_path)
+    from stockpulse.config import StrategyMode
+
+    settings = AppSettings(
+        strategy_mode=StrategyMode.INTRADAY,
+        account_equity=Decimal("1000000"),
+        allow_short=True,
+        allow_odd_lot=False,
+        data_dir=tmp_path,
+    )
     risk = IntradayRiskEngine(settings.account_equity, day_live)
     journal = IntradayJournal(tmp_path / "journal.db")
     sent_payloads: list[dict] = []
@@ -1052,7 +1116,15 @@ async def test_run_watch_rollover_tick_does_not_leak_into_prior_minute_bar(
     ]
     stream = _FakeStreamClient(prints)
     rest = _FakeRestClient(meta, bars_5m)
-    settings = AppSettings(account_equity=Decimal("1000000"), data_dir=tmp_path)
+    from stockpulse.config import StrategyMode
+
+    settings = AppSettings(
+        strategy_mode=StrategyMode.INTRADAY,
+        account_equity=Decimal("1000000"),
+        allow_short=True,
+        allow_odd_lot=False,
+        data_dir=tmp_path,
+    )
     risk = IntradayRiskEngine(settings.account_equity, day_live)
     journal = IntradayJournal(tmp_path / "journal.db")
     events = await run_watch(
@@ -1139,7 +1211,15 @@ async def test_run_watch_daily_loss_halt_blocks_entries_and_persists(tmp_path: P
 
     stream = _FakeStreamClient(prints)
     rest = _FakeRestClient(meta, bars_5m)
-    settings = AppSettings(account_equity=Decimal("1000000"), data_dir=tmp_path)
+    from stockpulse.config import StrategyMode
+
+    settings = AppSettings(
+        strategy_mode=StrategyMode.INTRADAY,
+        account_equity=Decimal("1000000"),
+        allow_short=True,
+        allow_odd_lot=False,
+        data_dir=tmp_path,
+    )
     risk = IntradayRiskEngine(settings.account_equity, day_live)
     # Pre-load a >= 2% daily loss halt!
     risk.record_closed_trade(symbol, Decimal("-20000"))

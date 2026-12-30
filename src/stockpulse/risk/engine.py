@@ -11,7 +11,10 @@ from stockpulse.market.ticks import round_to_tick, step_ticks
 
 COMMISSION_RATE = Decimal("0.001425")
 MIN_COMMISSION = Decimal("20")
+DEFAULT_ODD_LOT_MIN_COMMISSION = Decimal("1")
 DAY_TRADE_TAX_RATE = Decimal("0.0015")
+EQUITY_SELL_TAX_RATE = Decimal("0.003")
+ETF_SELL_TAX_RATE = Decimal("0.001")
 DEFAULT_BASE_RISK_PCT = Decimal("0.0025")
 DEFAULT_DAILY_MAX_LOSS_PCT = Decimal("0.02")
 DEFAULT_FEE_DISCOUNT = Decimal("0.28")
@@ -55,25 +58,42 @@ def _require_positive_shares(shares: int) -> int:
     return shares
 
 
+def _require_board_lot(board_lot: int) -> int:
+    if not isinstance(board_lot, int) or isinstance(board_lot, bool) or board_lot <= 0:
+        raise ValueError(f"board_lot must be a positive integer, got {board_lot!r}")
+    return board_lot
+
+
 def _is_valid_positive_price(value: Decimal) -> bool:
     return isinstance(value, Decimal) and value.is_finite() and value > _ZERO
+
+
+def is_tw_etf_symbol(symbol: str) -> bool:
+    """Return ``True`` for ``00``-prefixed Taiwan ETFs (0.10% non-day-trade sell tax)."""
+    return normalize_tw_symbol(symbol).startswith("00")
 
 
 def calculate_leg_commission(
     notional: Decimal,
     fee_discount: Decimal = DEFAULT_FEE_DISCOUNT,
+    *,
+    is_odd_lot: bool = False,
+    odd_lot_min_commission: Decimal = DEFAULT_ODD_LOT_MIN_COMMISSION,
 ) -> Decimal:
     """Compute conservative whole-TWD brokerage commission for one execution leg.
 
     Uses ``ROUND_CEILING`` so risk sizing and Cost-Adjusted Break-Even never
-    underestimate trading costs.
+    underestimate trading costs. Applies ``odd_lot_min_commission`` (default
+    NT$ 1) when ``is_odd_lot=True`` and ``MIN_COMMISSION`` (NT$ 20) otherwise.
     """
     _require_non_negative_decimal("notional", notional)
     _require_fee_discount(fee_discount)
+    _require_non_negative_decimal("odd_lot_min_commission", odd_lot_min_commission)
     if notional == _ZERO:
         return _ZERO
+    min_commission = odd_lot_min_commission if is_odd_lot else MIN_COMMISSION
     raw = (notional * COMMISSION_RATE * fee_discount).quantize(_ONE, rounding=ROUND_CEILING)
-    return max(MIN_COMMISSION, raw)
+    return max(min_commission, raw)
 
 
 def calculate_day_trade_tax(sell_notional: Decimal) -> Decimal:
@@ -84,18 +104,54 @@ def calculate_day_trade_tax(sell_notional: Decimal) -> Decimal:
     return (sell_notional * DAY_TRADE_TAX_RATE).quantize(_ONE, rounding=ROUND_CEILING)
 
 
+def calculate_sell_tax(
+    sell_notional: Decimal,
+    *,
+    day_trade: bool = True,
+    symbol: str | None = None,
+) -> Decimal:
+    """Compute conservative whole-TWD Taiwan securities transaction tax on sell leg.
+
+    When ``day_trade=True``, applies the statutory ``0.15%`` day-trade tax.
+    When ``day_trade=False``, applies ``0.10%`` for ``00``-prefixed Taiwan ETFs
+    and ``0.30%`` for regular stocks (defaulting to ``0.30%`` if ``symbol`` is omitted).
+    """
+    _require_non_negative_decimal("sell_notional", sell_notional)
+    is_etf = is_tw_etf_symbol(symbol) if symbol is not None else False
+    if sell_notional == _ZERO:
+        return _ZERO
+    if day_trade:
+        rate = DAY_TRADE_TAX_RATE
+    else:
+        rate = ETF_SELL_TAX_RATE if is_etf else EQUITY_SELL_TAX_RATE
+    return (sell_notional * rate).quantize(_ONE, rounding=ROUND_CEILING)
+
+
 def calculate_roundtrip_cost(
     entry_price: Decimal,
     exit_price: Decimal,
     shares: int,
     side: TradeSide,
     fee_discount: Decimal = DEFAULT_FEE_DISCOUNT,
+    *,
+    day_trade: bool = True,
+    symbol: str | None = None,
+    board_lot: int = BOARD_LOT_SHARES,
+    odd_lot_min_commission: Decimal = DEFAULT_ODD_LOT_MIN_COMMISSION,
 ) -> Decimal:
-    """Compute total round-trip commission (both legs) plus sell-leg day-trade tax."""
+    """Compute total round-trip commission (both legs) plus sell-leg securities tax.
+
+    Defaults to intraday day-trade rules (``0.15%`` tax, NT$ 20 min commission)
+    for backward compatibility. When ``day_trade=False``, uses statutory sell tax
+    (``0.10%`` ETF / ``0.30%`` equity) and applies ``odd_lot_min_commission`` for
+    quantities strictly below ``board_lot``.
+    """
     _require_positive_decimal("entry_price", entry_price)
     _require_positive_decimal("exit_price", exit_price)
     _require_positive_shares(shares)
     _require_fee_discount(fee_discount)
+    _require_board_lot(board_lot)
+    _require_non_negative_decimal("odd_lot_min_commission", odd_lot_min_commission)
 
     share_qty = Decimal(shares)
     if side is TradeSide.LONG:
@@ -107,10 +163,21 @@ def calculate_roundtrip_cost(
     else:
         raise ValueError(f"Unsupported TradeSide: {side!r}")
 
+    is_odd_lot = (not day_trade) and (shares < board_lot)
     return (
-        calculate_leg_commission(buy_notional, fee_discount)
-        + calculate_leg_commission(sell_notional, fee_discount)
-        + calculate_day_trade_tax(sell_notional)
+        calculate_leg_commission(
+            buy_notional,
+            fee_discount,
+            is_odd_lot=is_odd_lot,
+            odd_lot_min_commission=odd_lot_min_commission,
+        )
+        + calculate_leg_commission(
+            sell_notional,
+            fee_discount,
+            is_odd_lot=is_odd_lot,
+            odd_lot_min_commission=odd_lot_min_commission,
+        )
+        + calculate_sell_tax(sell_notional, day_trade=day_trade, symbol=symbol)
     )
 
 
@@ -120,12 +187,19 @@ def calculate_trade_pnl(
     exit_price: Decimal,
     shares: int,
     fee_discount: Decimal = DEFAULT_FEE_DISCOUNT,
+    *,
+    day_trade: bool = True,
+    symbol: str | None = None,
+    board_lot: int = BOARD_LOT_SHARES,
+    odd_lot_min_commission: Decimal = DEFAULT_ODD_LOT_MIN_COMMISSION,
 ) -> tuple[Decimal, Decimal, Decimal]:
     """Return ``(gross_pnl, fees_and_tax, net_pnl)`` using exact ``Decimal`` arithmetic."""
     _require_positive_decimal("entry_price", entry_price)
     _require_positive_decimal("exit_price", exit_price)
     _require_positive_shares(shares)
     _require_fee_discount(fee_discount)
+    _require_board_lot(board_lot)
+    _require_non_negative_decimal("odd_lot_min_commission", odd_lot_min_commission)
 
     share_qty = Decimal(shares)
     if side is TradeSide.LONG:
@@ -135,7 +209,17 @@ def calculate_trade_pnl(
     else:
         raise ValueError(f"Unsupported TradeSide: {side!r}")
 
-    fees_and_tax = calculate_roundtrip_cost(entry_price, exit_price, shares, side, fee_discount)
+    fees_and_tax = calculate_roundtrip_cost(
+        entry_price,
+        exit_price,
+        shares,
+        side,
+        fee_discount,
+        day_trade=day_trade,
+        symbol=symbol,
+        board_lot=board_lot,
+        odd_lot_min_commission=odd_lot_min_commission,
+    )
     return gross_pnl, fees_and_tax, gross_pnl - fees_and_tax
 
 
@@ -144,30 +228,67 @@ def compute_cost_adjusted_be(
     entry_price: Decimal,
     shares: int,
     fee_discount: Decimal = DEFAULT_FEE_DISCOUNT,
+    *,
+    day_trade: bool = True,
+    symbol: str | None = None,
+    board_lot: int = BOARD_LOT_SHARES,
+    odd_lot_min_commission: Decimal = DEFAULT_ODD_LOT_MIN_COMMISSION,
 ) -> Decimal:
     """Return the tightest valid TW tick price where net round-trip PnL is ``>= 0``.
 
     Rounds outward (``>= entry_price`` for ``LONG``, ``<= entry_price`` for ``SHORT``)
-    accounting for both legs' brokerage commissions and the ``0.15%`` day-trade tax.
+    accounting for both legs' brokerage commissions and applicable sell-leg tax.
     """
     _require_positive_decimal("entry_price", entry_price)
     _require_positive_shares(shares)
     _require_fee_discount(fee_discount)
+    _require_board_lot(board_lot)
+    _require_non_negative_decimal("odd_lot_min_commission", odd_lot_min_commission)
 
     share_qty = Decimal(shares)
+    is_odd_lot = (not day_trade) and (shares < board_lot)
     if side is TradeSide.LONG:
-        min_cost = calculate_roundtrip_cost(entry_price, entry_price, shares, side, fee_discount)
+        min_cost = calculate_roundtrip_cost(
+            entry_price,
+            entry_price,
+            shares,
+            side,
+            fee_discount,
+            day_trade=day_trade,
+            symbol=symbol,
+            board_lot=board_lot,
+            odd_lot_min_commission=odd_lot_min_commission,
+        )
         candidate = round_to_tick(entry_price + (min_cost / share_qty), "up")
-        while calculate_trade_pnl(side, entry_price, candidate, shares, fee_discount)[2] < _ZERO:
+        while (
+            calculate_trade_pnl(
+                side,
+                entry_price,
+                candidate,
+                shares,
+                fee_discount,
+                day_trade=day_trade,
+                symbol=symbol,
+                board_lot=board_lot,
+                odd_lot_min_commission=odd_lot_min_commission,
+            )[2]
+            < _ZERO
+        ):
             candidate = step_ticks(candidate, 1)
         return candidate
 
     if side is TradeSide.SHORT:
         entry_notional = entry_price * share_qty
+        min_comm = odd_lot_min_commission if is_odd_lot else MIN_COMMISSION
         min_cost = (
-            calculate_leg_commission(entry_notional, fee_discount)
-            + calculate_day_trade_tax(entry_notional)
-            + MIN_COMMISSION
+            calculate_leg_commission(
+                entry_notional,
+                fee_discount,
+                is_odd_lot=is_odd_lot,
+                odd_lot_min_commission=odd_lot_min_commission,
+            )
+            + calculate_sell_tax(entry_notional, day_trade=day_trade, symbol=symbol)
+            + min_comm
         )
         upper_price = entry_price - (min_cost / share_qty)
         if upper_price <= _ZERO:
@@ -176,7 +297,20 @@ def compute_cost_adjusted_be(
                 f"SHORT {shares} shares @ {entry_price}"
             )
         candidate = round_to_tick(upper_price, "down")
-        while calculate_trade_pnl(side, entry_price, candidate, shares, fee_discount)[2] < _ZERO:
+        while (
+            calculate_trade_pnl(
+                side,
+                entry_price,
+                candidate,
+                shares,
+                fee_discount,
+                day_trade=day_trade,
+                symbol=symbol,
+                board_lot=board_lot,
+                odd_lot_min_commission=odd_lot_min_commission,
+            )[2]
+            < _ZERO
+        ):
             try:
                 candidate = step_ticks(candidate, -1)
             except ValueError as exc:
