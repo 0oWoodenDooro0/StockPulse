@@ -122,7 +122,8 @@ class AppSettings(BaseSettings):
             self.strategy_mode is StrategyMode.SWING
             and "allow_odd_lot" not in self.model_fields_set
         ):
-            self.allow_odd_lot = True
+            # Use object.__setattr__ so model_fields_set still reflects explicit user overrides.
+            object.__setattr__(self, "allow_odd_lot", True)
         return self
 
     @property

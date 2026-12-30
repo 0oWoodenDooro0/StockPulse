@@ -120,8 +120,8 @@ def _resolve_strategy_mode(raw_mode: str | None, settings: AppSettings) -> AppSe
         )
         raise typer.Exit(code=1) from exc
     updates: dict[str, object] = {"strategy_mode": resolved}
-    if resolved is StrategyMode.SWING and "allow_odd_lot" not in settings.model_fields_set:
-        updates["allow_odd_lot"] = True
+    if "allow_odd_lot" not in settings.model_fields_set:
+        updates["allow_odd_lot"] = resolved is StrategyMode.SWING
     return settings.model_copy(update=updates)
 
 

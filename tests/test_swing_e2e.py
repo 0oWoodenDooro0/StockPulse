@@ -1093,3 +1093,10 @@ def test_cli_swing_mode_preserves_odd_lot_and_skips_intraday_auto_select(
     assert bad.exit_code != 0
     assert "intraday mode only" in bad.output
 
+    # Switching from STOCKPULSE_STRATEGY_MODE=swing to --mode intraday restores allow_odd_lot=False.
+    monkeypatch.setenv("STOCKPULSE_STRATEGY_MODE", "swing")
+    res_intra = runner.invoke(app, ["serve", "--mode", "intraday", "--once", "--dry-run"])
+    assert res_intra.exit_code == 0, res_intra.output
+    assert captured["allow_odd_lot"] is False
+    assert captured["auto_select"] is True
+
