@@ -475,6 +475,61 @@ def test_profit_rolling_caps_risk_to_house_money() -> None:
     assert engine.active_trade_risk_budget(aggressive_profit_roll=True) == Decimal("2500")
 
 
+def test_intraday_cash_cap_enforces_board_lot_affordability_and_open_notional() -> None:
+    engine = IntradayRiskEngine(
+        Decimal("100000"),
+        date(2026, 12, 30),
+        base_risk_pct=Decimal("0.01"),
+        daily_max_loss_pct=Decimal("0.02"),
+        enforce_cash_cap=True,
+    )
+    assert engine.available_cash == Decimal("100000")
+
+    # 100 TWD x 1000 = 100,000 + 40 buy commission = 100,040 > 100,000 -> rejected
+    too_expensive = engine.evaluate_entry(
+        "2303", TradeSide.LONG, Decimal("100"), Decimal("99.5"), allow_odd_lot=False
+    )
+    assert too_expensive.approved is False
+    assert too_expensive.reject_reason == "INSUFFICIENT_CASH_FOR_MIN_UNIT"
+    assert too_expensive.shares == 0
+
+    # 20 TWD with tight 0.05 stop and 1,000 TWD budget: risk alone would allow >5 lots,
+    # but cash cap (100,000 TWD incl. commission) caps at 4 lots (80,000 + 32 = 80,032).
+    capped = engine.evaluate_entry(
+        "2610", TradeSide.LONG, Decimal("20"), Decimal("19.95"), allow_odd_lot=False
+    )
+    assert capped.approved is True
+    assert capped.lots == 4
+    assert capped.shares == 4000
+    assert capped.notional == Decimal("80000")
+    assert capped.required_cash == Decimal("80032")
+    assert capped.required_cash <= engine.available_cash
+
+    # Reserve open notional on 2356 (60,000 + 24 comm = 60,024); remaining cash = 39,976
+    engine.register_open_risk("2356", Decimal("500"), notional=Decimal("60024"))
+    assert engine.available_cash == Decimal("39976")
+
+    # A 45 TWD stock (45,020 required) cannot fit in remaining 39,976 cash
+    blocked = engine.evaluate_entry(
+        "2618", TradeSide.LONG, Decimal("45"), Decimal("44.8"), allow_odd_lot=False
+    )
+    assert blocked.approved is False
+    assert blocked.reject_reason == "INSUFFICIENT_CASH_FOR_MIN_UNIT"
+
+    # A 30 TWD stock (30,020 required) fits in 1 board lot
+    second = engine.evaluate_entry(
+        "2353", TradeSide.LONG, Decimal("30"), Decimal("29.7"), allow_odd_lot=False
+    )
+    assert second.approved is True
+    assert second.lots == 1
+    assert second.required_cash <= engine.available_cash
+
+    # Closing 2356 releases its open notional and updates available cash by net PnL
+    engine.record_closed_trade("2356", Decimal("-400"))
+    assert engine.open_notional_total == Decimal("0")
+    assert engine.available_cash == Decimal("99600")
+
+
 def test_journal_session_and_signal_events_roundtrip(tmp_path: Path) -> None:
     db_path = tmp_path / "data" / "journal.db"
     tz = ZoneInfo("Asia/Taipei")

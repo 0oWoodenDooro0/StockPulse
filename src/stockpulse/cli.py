@@ -29,6 +29,7 @@ from stockpulse.risk.engine import (
 from stockpulse.risk.swing import OpenSwingPosition, SwingRiskEngine
 from stockpulse.runner import load_swing_risk_engine, run_scan, run_watch
 from stockpulse.scheduler import run_serve
+from stockpulse.screener import select_daily_symbols
 
 app = typer.Typer(
     name="stockcli",
@@ -432,6 +433,108 @@ def market_status() -> None:
     console.print(table)
 
 
+@app.command("select")
+def select(
+    symbols: list[str] | None = typer.Argument(
+        default=None,
+        help="Optional candidate TW tickers (defaults to STOCKPULSE_CANDIDATE_SYMBOLS).",
+    ),
+    trade_date_str: str | None = typer.Option(
+        None,
+        "--date",
+        help="Target trading date YYYY-MM-DD (defaults to today, Taipei).",
+    ),
+    equity: str | None = typer.Option(
+        None,
+        "--equity",
+        help="Optional TWD equity override for board-lot affordability check.",
+    ),
+    max_symbols: int | None = typer.Option(
+        None,
+        "--max-symbols",
+        min=1,
+        max=5,
+        help="Maximum symbols to select (defaults to STOCKPULSE_FUGLE_WS_MAX_SYMBOLS).",
+    ),
+) -> None:
+    """Screen candidate stocks for today's board-lot affordable, day-trade-eligible top 5."""
+    _configure_logging()
+    settings = AppSettings()
+    try:
+        candidates = (
+            dedupe_tw_symbols(symbols) if symbols else settings.candidate_symbol_list
+        )
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    if not candidates:
+        typer.echo("Error: At least one candidate Taiwan symbol is required.", err=True)
+        raise typer.Exit(code=1)
+
+    target_date = (
+        _parse_iso_date("date", trade_date_str)
+        if trade_date_str is not None
+        else datetime.now(TAIPEI_TZ).date()
+    )
+    equity_override: Decimal | None = None
+    if equity is not None:
+        try:
+            equity_override = Decimal(equity)
+        except InvalidOperation as exc:
+            typer.echo(f"Error: Invalid equity {equity!r}.", err=True)
+            raise typer.Exit(code=1) from exc
+        if not equity_override.is_finite() or equity_override <= Decimal("0"):
+            typer.echo("Error: equity must be a finite positive decimal.", err=True)
+            raise typer.Exit(code=1)
+
+    _require_api_key(settings)
+    calendar = TWSessionCalendar()
+    cache_dir = settings.data_dir / "cache"
+    with FugleRestClient(
+        settings.fugle_api_key,
+        rpm=settings.fugle_rest_rpm,
+        cache_dir=cache_dir,
+    ) as rest_client:
+        result = select_daily_symbols(
+            candidates,
+            trade_date=target_date,
+            settings=settings,
+            rest_client=rest_client,
+            calendar=calendar,
+            equity_override=equity_override,
+            max_symbols=max_symbols,
+        )
+
+    table = Table(
+        title=(
+            f"Daily Watchlist Selection ({result.trade_date}, "
+            f"Prior {result.prior_trade_date}, Equity {result.equity_budget} TWD)"
+        )
+    )
+    table.add_column("Selected")
+    table.add_column("Symbol", style="cyan")
+    table.add_column("Name")
+    table.add_column("Ref Price", justify="right")
+    table.add_column("1-Lot Cost", justify="right")
+    table.add_column("DT")
+    table.add_column("Prior Turnover", justify="right")
+    table.add_column("Status")
+    for ev in result.evaluations:
+        status = "SELECTED" if ev.selected else (ev.reject_reason or "RANKED_OUT")
+        table.add_row(
+            "YES" if ev.selected else "-",
+            ev.symbol,
+            ev.name,
+            str(ev.reference_price) if ev.reference_price is not None else "-",
+            str(ev.board_lot_cost) if ev.board_lot_cost is not None else "-",
+            "YES" if ev.can_day_trade else ("BUY" if ev.can_buy_day_trade else "NO"),
+            f"{ev.prior_turnover:,.0f}" if ev.prior_turnover > Decimal("0") else "-",
+            status,
+        )
+    console.print(table)
+    typer.echo(f"Selected ({len(result.selected_symbols)}): {','.join(result.selected_symbols)}")
+
+
 @app.command("scan")
 def scan(
     symbols: list[str] | None = typer.Argument(
@@ -536,10 +639,20 @@ def watch(
         "--aggressive-profit-roll",
         help="Cap post-profit risk using realized intraday profit (worst-case daily PnL >= 0).",
     ),
+    auto_select: bool | None = typer.Option(
+        None,
+        "--auto-select/--no-auto-select",
+        help="Dynamically pick today's affordable day-trade top symbols from candidate pool.",
+    ),
 ) -> None:
     """Stream real-time Fugle trades prints (<= 5 symbols) with deterministic risk & alerts."""
     _configure_logging()
     settings = _resolve_strategy_mode(mode, AppSettings())
+    use_auto_select = (
+        auto_select
+        if auto_select is not None
+        else (settings.auto_select_symbols and not symbols)
+    )
     try:
         target_symbols = _resolve_symbols(symbols, settings)
     except ValueError as exc:
@@ -578,11 +691,29 @@ def watch(
             journal.upsert_portfolio_state(risk_engine.state, mode="swing")
         else:
             existing_session = journal.get_daily_session(today)
-            risk_engine = IntradayRiskEngine(settings.account_equity, today)
+            risk_engine = IntradayRiskEngine(
+                settings.account_equity,
+                today,
+                base_risk_pct=settings.intraday_risk_pct,
+                daily_max_loss_pct=settings.intraday_daily_max_loss_pct,
+                enforce_cash_cap=settings.enforce_cash_cap,
+            )
             if existing_session is not None:
                 risk_engine.state = existing_session
             else:
                 journal.upsert_daily_session(risk_engine.state)
+
+        stream_symbols = target_symbols
+        if use_auto_select and settings.candidate_symbol_list:
+            selection = select_daily_symbols(
+                settings.candidate_symbol_list,
+                trade_date=today,
+                settings=settings,
+                rest_client=rest_client,
+                calendar=calendar,
+            )
+            if selection.selected_symbols:
+                stream_symbols = selection.selected_symbols
 
         stream_client = FugleStreamClient(
             settings.fugle_api_key,
@@ -590,7 +721,7 @@ def watch(
         )
         events = asyncio.run(
             run_watch(
-                target_symbols,
+                stream_symbols,
                 settings=settings,
                 rest_client=rest_client,
                 stream_client=stream_client,
@@ -629,10 +760,20 @@ def serve(
         "--aggressive-profit-roll",
         help="Cap post-profit risk using realized intraday profit (worst-case daily PnL >= 0).",
     ),
+    auto_select: bool | None = typer.Option(
+        None,
+        "--auto-select/--no-auto-select",
+        help="Dynamically re-select affordable day-trade top symbols before each session.",
+    ),
 ) -> None:
     """Auto-start on XTAI trading days, supervise live stream, and emit lifecycle alerts."""
     _configure_logging()
     settings = _resolve_strategy_mode(mode, AppSettings())
+    use_auto_select = (
+        auto_select
+        if auto_select is not None
+        else (settings.auto_select_symbols and not symbols)
+    )
     try:
         target_symbols = _resolve_symbols(symbols, settings)
     except ValueError as exc:
@@ -691,6 +832,8 @@ def serve(
                     once=once,
                     dry_run=dry_run,
                     aggressive_profit_roll=aggressive_profit_roll,
+                    auto_select_symbols=use_auto_select,
+                    candidate_symbols=settings.candidate_symbol_list,
                     stop_event=stop_event,
                 )
             )
@@ -701,13 +844,21 @@ def serve(
 
 @app.command("backtest")
 def backtest(
-    symbol: str = typer.Argument(..., help="Taiwan ticker symbol (e.g. 2330)."),
+    symbol: str | None = typer.Argument(
+        default=None,
+        help="Taiwan ticker symbol (e.g. 2303). Omit or pass --dynamic for daily pool replay.",
+    ),
     start: str = typer.Option(..., "--start", help="Start date (YYYY-MM-DD)."),
     end: str = typer.Option(..., "--end", help="End date (YYYY-MM-DD)."),
     mode: str | None = typer.Option(
         None,
         "--mode",
         help="Strategy mode: swing or intraday (defaults to STOCKPULSE_STRATEGY_MODE).",
+    ),
+    dynamic: bool = typer.Option(
+        False,
+        "--dynamic",
+        help="Replay intraday pool with daily zero-lookahead symbol selection.",
     ),
     record: bool = typer.Option(
         False,
@@ -718,17 +869,27 @@ def backtest(
     """Run a zero-lookahead historical replay using OrderflowMode.BAR_PROXY."""
     _configure_logging()
     settings = _resolve_strategy_mode(mode, AppSettings())
-    try:
-        norm_symbol = normalize_tw_symbol(symbol)
-    except ValueError as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
 
     start_date = _parse_iso_date("start", start)
     end_date = _parse_iso_date("end", end)
     if start_date > end_date:
         typer.echo(f"Error: start date {start_date} must not follow end date {end_date}.", err=True)
         raise typer.Exit(code=1)
+
+    run_dynamic_mode = dynamic or symbol is None
+    if run_dynamic_mode and settings.strategy_mode != StrategyMode.INTRADAY:
+        typer.echo("Error: --dynamic backtest is supported in intraday mode only.", err=True)
+        raise typer.Exit(code=1)
+
+    norm_symbol: str | None = None
+    if not run_dynamic_mode:
+        assert symbol is not None
+        try:
+            norm_symbol = normalize_tw_symbol(symbol)
+        except ValueError as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+
     _require_api_key(settings)
 
     calendar = TWSessionCalendar()
@@ -744,6 +905,41 @@ def backtest(
         ) as rest_client,
     ):
         runner = BacktestRunner(rest_client, calendar, settings, journal=journal)
+        if run_dynamic_mode:
+            dyn_report = runner.run_dynamic(
+                settings.candidate_symbol_list,
+                start_date,
+                end_date,
+                record_to_journal=record,
+            )
+            table = Table(
+                title=(
+                    f"Dynamic Intraday Backtest ({dyn_report.start_date} ~ "
+                    f"{dyn_report.end_date}, {len(dyn_report.candidate_symbols)} candidates)"
+                )
+            )
+            table.add_column("Metric", style="cyan")
+            table.add_column("Value", justify="right", style="bold")
+            table.add_row("Orderflow Mode", dyn_report.orderflow_mode.value)
+            table.add_row("Trading Days Evaluated", str(dyn_report.trading_days_evaluated))
+            table.add_row("Starting Equity", f"{dyn_report.starting_equity} TWD")
+            table.add_row("Ending Equity", f"{dyn_report.ending_equity} TWD")
+            table.add_row("Total Trades", str(dyn_report.summary.total_trades))
+            table.add_row(
+                "Win / Loss",
+                f"{dyn_report.summary.winning_trades} / {dyn_report.summary.losing_trades}",
+            )
+            win_pct = (dyn_report.summary.win_rate * Decimal("100")).quantize(Decimal("0.01"))
+            table.add_row("Win Rate", f"{win_pct}%")
+            table.add_row("Gross PnL", f"{dyn_report.summary.gross_pnl} TWD")
+            table.add_row("Fees & Tax", f"{dyn_report.summary.total_fees_and_tax} TWD")
+            table.add_row("Net PnL", f"{dyn_report.summary.net_pnl} TWD")
+            table.add_row("Max Drawdown", f"{dyn_report.summary.max_drawdown} TWD")
+            table.add_row("Daily Halts", str(dyn_report.daily_halts))
+            console.print(table)
+            return
+
+        assert norm_symbol is not None
         report = runner.run(norm_symbol, start_date, end_date, record_to_journal=record)
 
     table = Table(

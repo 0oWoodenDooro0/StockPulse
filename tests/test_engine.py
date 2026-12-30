@@ -503,7 +503,7 @@ class TestSymbolAuctionEngine:
 
         # Absorption: counter-trend SELL prints at LVN that fail to close 1m bar below 103.5
         engine.on_trade(_trade(11, "103.5", 10, second=5, bid="103.5", ask="104.0"))
-        # Pro-trend BUY Outlier Big Trade at 104.0 (stop must be 1 tick below = 103.5)
+        # Pro-trend BUY Outlier Big Trade at 104.0 (structural stop anchors below LVN/retest low)
         engine.on_trade(_trade(11, "104.0", 300, second=15, bid="103.5", ask="104.0"))
 
         # Weak doji candle does NOT trigger entry
@@ -517,8 +517,8 @@ class TestSymbolAuctionEngine:
         assert [e.event_type for e in entry_events] == [SignalEventType.ENTRY_TRIGGER]
         ev = entry_events[0]
         assert ev.side == TradeSide.LONG
-        assert ev.stop_price == step_ticks(Decimal("104.0"), -1)
-        assert ev.stop_price == Decimal("103.5")
+        assert ev.stop_price == step_ticks(Decimal("103.5"), -1)
+        assert ev.stop_price == Decimal("103.0")
         assert is_valid_tick(ev.stop_price)
         assert ev.target_poc == Decimal("106.0")
         assert ev.is_trend_extension is False
@@ -580,10 +580,48 @@ class TestSymbolAuctionEngine:
         entries = [e for e in ev_entry if e.event_type == SignalEventType.ENTRY_TRIGGER]
         assert len(entries) == 1
         assert entries[0].side == TradeSide.SHORT
-        assert entries[0].stop_price == step_ticks(Decimal("101.5"), 1)
-        assert entries[0].stop_price == Decimal("102.0")
+        # Structural stop sits 1 tick above max(big_trade, active_lvn, retest_extreme) = 102.5
+        assert entries[0].stop_price == step_ticks(Decimal("102.5"), 1)
+        assert entries[0].stop_price == Decimal("103.0")
         assert is_valid_tick(entries[0].stop_price)
         assert entries[0].target_poc == Decimal("99.0")
+
+    def test_long_bar_proxy_structural_stop_anchors_below_retest_wick_and_lvn(self) -> None:
+        prior = _make_prior_profile("99.0", "100.5", "102.0")
+        engine = SymbolAuctionEngine(
+            symbol="2303",
+            prior_profile=prior,
+            prior_pocs=[Decimal("100.5"), Decimal("108.0")],
+            allow_short=True,
+            can_day_trade=True,
+            orderflow_mode=OrderflowMode.BAR_PROXY,
+            lvn_proximity_ticks=1,
+        )
+        ev_oob = engine.on_5m_bar(_bar(5, "101.5", "103.0", "101.5", "102.5", 150, timeframe=5))
+        assert [e.event_type for e in ev_oob] == [SignalEventType.OUT_OF_BALANCE]
+
+        for i in range(20):
+            if i < 9:
+                engine.on_1m_bar(_bar(6 + i, "102.5", "103.0", "102.5", "103.0", 50 + (i % 5)))
+            elif i == 9:
+                engine.on_1m_bar(_bar(6 + i, "103.5", "103.5", "103.5", "103.5", 2))
+            else:
+                engine.on_1m_bar(_bar(6 + i, "104.0", "105.0", "104.0", "104.5", 50 + (i % 5)))
+
+        engine.on_5m_bar(_bar(30, "102.5", "105.0", "102.5", "104.5", 200, timeframe=5))
+        assert Decimal("103.5") in engine.active_lvns
+
+        # Counter-trend pullback bar wicks down to 103.0 while closing at LVN 103.5 (negative delta)
+        ev_retest = engine.on_1m_bar(_bar(31, "104.5", "104.5", "103.0", "103.5", 60))
+        assert any(e.event_type == SignalEventType.LVN_ALERT for e in ev_retest)
+
+        # Full-body pro-trend outlier BUY bar closing at 105.0 -> stop must be 1 tick below 103.0
+        ev_entry = engine.on_1m_bar(_bar(32, "103.5", "105.0", "103.5", "105.0", 500))
+        entries = [e for e in ev_entry if e.event_type == SignalEventType.ENTRY_TRIGGER]
+        assert len(entries) == 1
+        assert entries[0].price == Decimal("105.0")
+        assert entries[0].stop_price == Decimal("102.5")
+        assert entries[0].stop_price < entries[0].lvn_price
 
     def test_incomplete_trigger_does_not_fire_without_absorption_or_big_trade(self) -> None:
         prior = _make_prior_profile("99.0", "100.5", "102.0")

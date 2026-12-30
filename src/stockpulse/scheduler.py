@@ -28,6 +28,7 @@ from stockpulse.runner import (
     bootstrap_watch_session,
     load_swing_risk_engine,
 )
+from stockpulse.screener import select_daily_symbols
 
 logger = logging.getLogger(__name__)
 
@@ -136,7 +137,13 @@ def _init_session_risk_engine(
 ) -> IntradayRiskEngine:
     existing = journal.get_daily_session(trade_date)
     if existing is not None:
-        risk_engine = IntradayRiskEngine(existing.starting_equity, trade_date)
+        risk_engine = IntradayRiskEngine(
+            existing.starting_equity,
+            trade_date,
+            base_risk_pct=existing.base_risk_pct,
+            daily_max_loss_pct=existing.daily_max_loss_pct,
+            enforce_cash_cap=settings.enforce_cash_cap,
+        )
         risk_engine.state = existing
         return risk_engine
 
@@ -146,7 +153,13 @@ def _init_session_risk_engine(
         if carried > Decimal("0"):
             starting_equity = carried
 
-    risk_engine = IntradayRiskEngine(starting_equity, trade_date)
+    risk_engine = IntradayRiskEngine(
+        starting_equity,
+        trade_date,
+        base_risk_pct=settings.intraday_risk_pct,
+        daily_max_loss_pct=settings.intraday_daily_max_loss_pct,
+        enforce_cash_cap=settings.enforce_cash_cap,
+    )
     journal.upsert_daily_session(risk_engine.state)
     return risk_engine
 
@@ -574,6 +587,8 @@ async def run_serve(
     once: bool = False,
     dry_run: bool = False,
     aggressive_profit_roll: bool = False,
+    auto_select_symbols: bool = False,
+    candidate_symbols: Sequence[str] | None = None,
     max_sessions: int | None = None,
     stop_event: asyncio.Event | None = None,
     clock: ClockFn = _default_clock,
@@ -586,6 +601,11 @@ async def run_serve(
             f"Fugle Free Tier allows at most {settings.fugle_ws_max_symbols} streamed symbols, "
             f"got {len(validated)}"
         )
+    screener_pool = (
+        list(candidate_symbols)
+        if candidate_symbols is not None
+        else settings.candidate_symbol_list
+    )
 
     summaries: list[SessionSummary] = []
     last_completed_date: date | None = None
@@ -648,8 +668,42 @@ async def run_serve(
             if interrupted:
                 break
 
+        session_symbols: Sequence[str] = validated
+        if auto_select_symbols and screener_pool:
+            today_equity = settings.account_equity
+            if (
+                isinstance(last_risk_state, DailySessionRiskState)
+                and last_risk_state.trade_date != window.trade_date
+            ):
+                carried = last_risk_state.starting_equity + last_risk_state.realized_pnl
+                if carried > Decimal("0"):
+                    today_equity = carried
+            selection = select_daily_symbols(
+                screener_pool,
+                trade_date=window.trade_date,
+                settings=settings,
+                rest_client=rest_client,
+                calendar=calendar,
+                equity_override=today_equity,
+            )
+            if selection.selected_symbols:
+                session_symbols = selection.selected_symbols
+                logger.info(
+                    "supervisor_daily_selection trade_date=%s equity=%s selected=%s",
+                    window.trade_date.isoformat(),
+                    today_equity,
+                    ",".join(session_symbols),
+                )
+            else:
+                logger.warning(
+                    "status=DEGRADED supervisor_screener trade_date=%s "
+                    "cause=no_eligible_candidates fallback=%s",
+                    window.trade_date.isoformat(),
+                    ",".join(validated),
+                )
+
         summary, last_risk_state = await run_trading_session(
-            validated,
+            session_symbols,
             window=window,
             settings=settings,
             rest_client=rest_client,

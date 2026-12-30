@@ -2,15 +2,16 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Protocol
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
-from stockpulse.config import AppSettings, StrategyMode, normalize_tw_symbol
+from stockpulse.config import AppSettings, StrategyMode, dedupe_tw_symbols, normalize_tw_symbol
 from stockpulse.engine.state_machine import (
     ActivePositionPlan,
     SignalEvent,
@@ -18,12 +19,13 @@ from stockpulse.engine.state_machine import (
     SymbolAuctionEngine,
 )
 from stockpulse.engine.swing_machine import SwingAuctionEngine
-from stockpulse.engine.volume_profile import build_volume_profile_from_bars
+from stockpulse.engine.volume_profile import VolumeProfile, build_volume_profile_from_bars
 from stockpulse.journal.store import IntradayJournal, JournalSummary, JournalTradeRecord
 from stockpulse.market.calendar import EOD_FLATTEN_TIME, TAIPEI_TZ, TWSessionCalendar
 from stockpulse.market.models import CandleBar, OrderflowMode, TickerMeta, TradeSide
 from stockpulse.risk.engine import IntradayRiskEngine, calculate_trade_pnl
 from stockpulse.risk.swing import OpenSwingPosition, SwingRiskEngine
+from stockpulse.screener import evaluate_candidate, rank_daily_candidates
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +78,26 @@ class BacktestReport(BaseModel):
     strategy_mode: StrategyMode = StrategyMode.INTRADAY
     open_positions_at_end: int = 0
     ending_unrealized_pnl: Decimal = Decimal("0")
+
+
+class DynamicBacktestReport(BaseModel):
+    """Summary report for a zero-lookahead daily dynamic-selection intraday replay."""
+
+    model_config = ConfigDict(frozen=True)
+
+    candidate_symbols: list[str]
+    start_date: date
+    end_date: date
+    orderflow_mode: OrderflowMode
+    trading_days_evaluated: int
+    starting_equity: Decimal
+    ending_equity: Decimal
+    summary: JournalSummary
+    trades: list[JournalTradeRecord]
+    daily_halts: int
+    daily_selections: dict[date, list[str]] = Field(default_factory=dict)
+    per_symbol_net_pnl: dict[str, Decimal] = Field(default_factory=dict)
+    per_symbol_trades: dict[str, int] = Field(default_factory=dict)
 
 
 @dataclass
@@ -493,7 +515,13 @@ class BacktestRunner:
         bars_5m_by_day = _group_bars_by_day(bars_5m)
         bars_1m_by_day = _group_bars_by_day(bars_1m)
 
-        risk_engine = IntradayRiskEngine(starting_equity, trading_days[0])
+        risk_engine = IntradayRiskEngine(
+            starting_equity,
+            trading_days[0],
+            base_risk_pct=self._settings.intraday_risk_pct,
+            daily_max_loss_pct=self._settings.intraday_daily_max_loss_pct,
+            enforce_cash_cap=self._settings.enforce_cash_cap,
+        )
         current_equity = starting_equity
         trades: list[JournalTradeRecord] = []
         trading_days_evaluated = 0
@@ -603,6 +631,236 @@ class BacktestRunner:
             daily_halts=daily_halts,
         )
 
+    def run_dynamic(
+        self,
+        candidate_symbols: Sequence[str],
+        start_date: date,
+        end_date: date,
+        *,
+        max_symbols: int | None = None,
+        record_to_journal: bool = False,
+        aggressive_profit_roll: bool = False,
+    ) -> DynamicBacktestReport:
+        """Replay intraday bars with daily zero-lookahead symbol selection and shared risk."""
+        candidates = dedupe_tw_symbols(candidate_symbols)
+        if not candidates:
+            raise ValueError("candidate_symbols must contain at least one Taiwan symbol")
+        if start_date > end_date:
+            raise ValueError(f"start_date {start_date} must not follow end_date {end_date}")
+
+        cap = self._settings.fugle_ws_max_symbols if max_symbols is None else max_symbols
+        if cap < 1 or cap > self._settings.fugle_ws_max_symbols:
+            raise ValueError(
+                f"max_symbols must be within 1..{self._settings.fugle_ws_max_symbols}, got {cap}"
+            )
+
+        starting_equity = self._settings.account_equity
+        trading_days = self._calendar.trading_days_between(start_date, end_date)
+        if not trading_days:
+            return DynamicBacktestReport(
+                candidate_symbols=candidates,
+                start_date=start_date,
+                end_date=end_date,
+                orderflow_mode=OrderflowMode.BAR_PROXY,
+                trading_days_evaluated=0,
+                starting_equity=starting_equity,
+                ending_equity=starting_equity,
+                summary=_summarize_records([]),
+                trades=[],
+                daily_halts=0,
+            )
+
+        first_prior_day = self._calendar.previous_trading_day(trading_days[0])
+        meta_by_sym: dict[str, TickerMeta] = {}
+        bars_5m_by_sym: dict[str, dict[date, list[CandleBar]]] = {}
+        bars_1m_by_sym: dict[str, dict[date, list[CandleBar]]] = {}
+        for sym in candidates:
+            try:
+                meta_by_sym[sym] = self._rest_client.fetch_ticker_meta(sym)
+                bars_5m_by_sym[sym] = _group_bars_by_day(
+                    self._rest_client.fetch_historical_candles(
+                        sym, first_prior_day, end_date, timeframe=5
+                    )
+                )
+                bars_1m_by_sym[sym] = _group_bars_by_day(
+                    self._rest_client.fetch_historical_candles(
+                        sym, trading_days[0], end_date, timeframe=1
+                    )
+                )
+            except Exception as exc:
+                logger.warning(
+                    "status=DEGRADED dynamic_backtest symbol=%s cause=%s",
+                    sym,
+                    type(exc).__name__,
+                )
+
+        risk_engine = IntradayRiskEngine(
+            starting_equity,
+            trading_days[0],
+            base_risk_pct=self._settings.intraday_risk_pct,
+            daily_max_loss_pct=self._settings.intraday_daily_max_loss_pct,
+            enforce_cash_cap=self._settings.enforce_cash_cap,
+        )
+        current_equity = starting_equity
+        trades: list[JournalTradeRecord] = []
+        trading_days_evaluated = 0
+        daily_halts = 0
+        daily_selections: dict[date, list[str]] = {}
+        untouched_pocs: dict[str, set[Decimal]] = {sym: set() for sym in meta_by_sym}
+
+        for day in trading_days:
+            if current_equity <= Decimal("0"):
+                break
+            prev_day = self._calendar.previous_trading_day(day)
+            evals = []
+            prior_profiles: dict[str, VolumeProfile] = {}
+
+            for sym, meta in meta_by_sym.items():
+                prior_5m = sorted(
+                    bars_5m_by_sym[sym].get(prev_day, []), key=_bar_completion_key
+                )
+                if not prior_5m:
+                    continue
+                prior_profile = build_volume_profile_from_bars(prior_5m)
+                if prior_profile is None:
+                    continue
+                prior_profiles[sym] = prior_profile
+                untouched_pocs[sym].add(prior_profile.poc)
+                # Prior session's final close is Taiwan's statutory reference price for `day`.
+                evals.append(
+                    evaluate_candidate(
+                        symbol=sym,
+                        name=meta.name,
+                        reference_price=prior_5m[-1].close,
+                        board_lot=meta.board_lot,
+                        can_day_trade=meta.can_day_trade,
+                        can_buy_day_trade=meta.can_buy_day_trade,
+                        prior_bars=prior_5m,
+                        prior_trade_date=prev_day,
+                        equity_budget=current_equity,
+                        allow_short=self._settings.allow_short,
+                        allow_odd_lot=self._settings.allow_odd_lot,
+                        fee_discount=self._settings.broker_fee_discount,
+                    )
+                )
+
+            selection = rank_daily_candidates(
+                evals,
+                trade_date=day,
+                prior_trade_date=prev_day,
+                equity_budget=current_equity,
+                max_symbols=cap,
+            )
+            selected = selection.selected_symbols
+            daily_selections[day] = selected
+
+            if selected:
+                risk_engine.reset_for_day(day, current_equity)
+                trading_days_evaluated += 1
+                engines: dict[str, SymbolAuctionEngine] = {}
+                for sym in selected:
+                    meta = meta_by_sym[sym]
+                    prior_profile = prior_profiles[sym]
+                    engines[sym] = SymbolAuctionEngine(
+                        sym,
+                        prior_profile,
+                        prior_pocs=sorted(untouched_pocs[sym]),
+                        allow_short=self._settings.allow_short,
+                        can_day_trade=meta.can_day_trade,
+                        orderflow_mode=OrderflowMode.BAR_PROXY,
+                    )
+
+                merged_bars: list[CandleBar] = []
+                for sym in selected:
+                    merged_bars.extend(bars_1m_by_sym[sym].get(day, []))
+                    merged_bars.extend(bars_5m_by_sym[sym].get(day, []))
+                merged_bars.sort(key=lambda b: (_bar_completion_key(b), b.symbol))
+
+                open_trades: dict[str, _OpenBacktestTrade | None] = {sym: None for sym in selected}
+                last_close: dict[str, Decimal] = {}
+                last_ts: dict[str, datetime] = {}
+
+                for bar in merged_bars:
+                    sym = bar.symbol
+                    engine = engines[sym]
+                    last_close[sym] = bar.close
+                    last_ts[sym] = bar.timestamp.astimezone(TAIPEI_TZ)
+                    events = (
+                        engine.on_1m_bar(bar)
+                        if bar.timeframe_minutes == 1
+                        else engine.on_5m_bar(bar)
+                    )
+                    open_trades[sym] = self._process_events(
+                        events=events,
+                        day=day,
+                        symbol=sym,
+                        board_lot=meta_by_sym[sym].board_lot,
+                        engine=engine,
+                        risk_engine=risk_engine,
+                        open_trade=open_trades[sym],
+                        trades=trades,
+                        record_to_journal=record_to_journal,
+                        aggressive_profit_roll=aggressive_profit_roll,
+                    )
+
+                for sym in selected:
+                    if open_trades[sym] is not None and sym in last_close:
+                        eod_ts = datetime.combine(day, EOD_FLATTEN_TIME, tzinfo=TAIPEI_TZ)
+                        flatten_ts = max(eod_ts, last_ts[sym]) if sym in last_ts else eod_ts
+                        eod_event = engines[sym].check_eod_flatten(flatten_ts, last_close[sym])
+                        if eod_event is not None:
+                            open_trades[sym] = self._process_events(
+                                events=[eod_event],
+                                day=day,
+                                symbol=sym,
+                                board_lot=meta_by_sym[sym].board_lot,
+                                engine=engines[sym],
+                                risk_engine=risk_engine,
+                                open_trade=open_trades[sym],
+                                trades=trades,
+                                record_to_journal=record_to_journal,
+                                aggressive_profit_roll=aggressive_profit_roll,
+                            )
+
+                if risk_engine.state.halted:
+                    daily_halts += 1
+                current_equity += risk_engine.state.realized_pnl
+                if record_to_journal and self._journal is not None:
+                    self._journal.upsert_daily_session(risk_engine.state)
+
+            # Update untouched POCs across every candidate symbol for the completed session.
+            for sym in meta_by_sym:
+                day_5m = bars_5m_by_sym[sym].get(day, [])
+                if day_5m:
+                    lo = min(b.low for b in day_5m)
+                    hi = max(b.high for b in day_5m)
+                    untouched_pocs[sym] = {
+                        poc for poc in untouched_pocs[sym] if not (lo <= poc <= hi)
+                    }
+
+        summary = _summarize_records(trades)
+        per_sym_pnl: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
+        per_sym_count: dict[str, int] = defaultdict(int)
+        for tr in trades:
+            per_sym_pnl[tr.symbol] += tr.net_pnl
+            per_sym_count[tr.symbol] += 1
+
+        return DynamicBacktestReport(
+            candidate_symbols=candidates,
+            start_date=start_date,
+            end_date=end_date,
+            orderflow_mode=OrderflowMode.BAR_PROXY,
+            trading_days_evaluated=trading_days_evaluated,
+            starting_equity=starting_equity,
+            ending_equity=starting_equity + summary.net_pnl,
+            summary=summary,
+            trades=trades,
+            daily_halts=daily_halts,
+            daily_selections=daily_selections,
+            per_symbol_net_pnl=dict(per_sym_pnl),
+            per_symbol_trades=dict(per_sym_count),
+        )
+
     def _process_events(
         self,
         *,
@@ -630,6 +888,7 @@ class BacktestRunner:
                     allow_odd_lot=self._settings.allow_odd_lot,
                     fee_discount=self._settings.broker_fee_discount,
                     aggressive_profit_roll=aggressive_profit_roll,
+                    enforce_cash_cap=self._settings.enforce_cash_cap,
                 )
                 if not sizing.approved:
                     continue
@@ -645,7 +904,11 @@ class BacktestRunner:
                         cost_adjusted_be=sizing.cost_adjusted_be,
                     )
                 )
-                risk_engine.register_open_risk(symbol, sizing.estimated_max_loss)
+                risk_engine.register_open_risk(
+                    symbol,
+                    sizing.estimated_max_loss,
+                    notional=sizing.required_cash,
+                )
                 open_trade = _OpenBacktestTrade(
                     side=event.side,
                     entry_time=event.timestamp,

@@ -695,6 +695,7 @@ def _process_live_events(
                     allow_odd_lot=settings.allow_odd_lot,
                     fee_discount=settings.broker_fee_discount,
                     aggressive_profit_roll=aggressive_profit_roll,
+                    enforce_cash_cap=settings.enforce_cash_cap,
                 )
                 if sizing.approved:
                     engine.confirm_position_opened(
@@ -709,7 +710,11 @@ def _process_live_events(
                             cost_adjusted_be=sizing.cost_adjusted_be,
                         )
                     )
-                    risk_engine.register_open_risk(event.symbol, sizing.estimated_max_loss)
+                    risk_engine.register_open_risk(
+                        event.symbol,
+                        sizing.estimated_max_loss,
+                        notional=sizing.required_cash,
+                    )
                     open_trades[event.symbol] = _OpenLiveTrade(
                         side=event.side,
                         entry_time=event.timestamp,

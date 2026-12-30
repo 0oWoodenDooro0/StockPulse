@@ -624,6 +624,7 @@ class SymbolAuctionEngine:
                 self._retest_big_trade = None
                 self._retest_counter_flow_seen = False
                 self._retest_delta_acc = 0
+                self._retest_extreme = None
                 return events
 
             if (
@@ -632,8 +633,11 @@ class SymbolAuctionEngine:
                 and self.current_cvd > 0
                 and is_full_body_confirmation(bar, TradeSide.LONG, self.active_lvn)
             ):
+                stop_anchors = [self._retest_big_trade.price, self.active_lvn]
+                if self._retest_extreme is not None:
+                    stop_anchors.append(self._retest_extreme)
                 stop_price = _safe_step_down(
-                    round_to_tick(self._retest_big_trade.price, "nearest"), 1
+                    round_to_tick(min(stop_anchors), "down"), 1
                 )
                 is_ext, target_poc = self._is_trend_extension(TradeSide.LONG, bar.close)
                 retest_swing = (
@@ -680,6 +684,7 @@ class SymbolAuctionEngine:
                 self._retest_big_trade = None
                 self._retest_counter_flow_seen = False
                 self._retest_delta_acc = 0
+                self._retest_extreme = None
                 return events
 
             if (
@@ -688,7 +693,10 @@ class SymbolAuctionEngine:
                 and self.current_cvd < 0
                 and is_full_body_confirmation(bar, TradeSide.SHORT, self.active_lvn)
             ):
-                stop_price = step_ticks(round_to_tick(self._retest_big_trade.price, "nearest"), 1)
+                stop_anchors = [self._retest_big_trade.price, self.active_lvn]
+                if self._retest_extreme is not None:
+                    stop_anchors.append(self._retest_extreme)
+                stop_price = step_ticks(round_to_tick(max(stop_anchors), "up"), 1)
                 is_ext, target_poc = self._is_trend_extension(TradeSide.SHORT, bar.close)
                 retest_swing = (
                     min(self.impulse_extreme, bar.low)

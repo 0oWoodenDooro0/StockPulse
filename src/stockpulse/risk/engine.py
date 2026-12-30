@@ -335,6 +335,8 @@ class SizingDecision(BaseModel):
     estimated_max_loss: Decimal
     cost_adjusted_be: Decimal | None
     profit_rolling_active: bool
+    notional: Decimal = _ZERO
+    required_cash: Decimal = _ZERO
     reject_reason: str | None = None
 
 
@@ -345,6 +347,7 @@ class DailySessionRiskState(BaseModel):
     starting_equity: Decimal
     realized_pnl: Decimal = _ZERO
     open_risk_by_symbol: dict[str, Decimal] = Field(default_factory=dict)
+    open_notional_by_symbol: dict[str, Decimal] = Field(default_factory=dict)
     trades_closed: int = Field(default=0, ge=0)
     halted: bool = False
     halt_reason: str | None = None
@@ -378,6 +381,7 @@ class IntradayRiskEngine:
         base_risk_pct: Decimal = DEFAULT_BASE_RISK_PCT,
         daily_max_loss_pct: Decimal = DEFAULT_DAILY_MAX_LOSS_PCT,
         profit_roll_fraction: Decimal = _ONE,
+        enforce_cash_cap: bool = False,
     ) -> None:
         _require_positive_decimal("starting_equity", starting_equity)
         _require_fraction("base_risk_pct", base_risk_pct)
@@ -385,6 +389,7 @@ class IntradayRiskEngine:
         _require_fraction("profit_roll_fraction", profit_roll_fraction)
 
         self.profit_roll_fraction = profit_roll_fraction
+        self.enforce_cash_cap = enforce_cash_cap
         self.state = DailySessionRiskState(
             trade_date=trade_date,
             starting_equity=starting_equity,
@@ -411,6 +416,19 @@ class IntradayRiskEngine:
     @property
     def open_risk_total(self) -> Decimal:
         return sum(self.state.open_risk_by_symbol.values(), _ZERO)
+
+    @property
+    def open_notional_total(self) -> Decimal:
+        """Total reserved intraday cash notional (incl. entry commission) across open symbols."""
+        return sum(self.state.open_notional_by_symbol.values(), _ZERO)
+
+    @property
+    def available_cash(self) -> Decimal:
+        """Unencumbered intraday cash available for new board-lot entries."""
+        return max(
+            _ZERO,
+            self.state.starting_equity + self.state.realized_pnl - self.open_notional_total,
+        )
 
     def active_trade_risk_budget(self, aggressive_profit_roll: bool = False) -> Decimal:
         """Return allowed worst-case TWD loss for the next new position."""
@@ -447,6 +465,7 @@ class IntradayRiskEngine:
         allow_odd_lot: bool = False,
         fee_discount: Decimal = DEFAULT_FEE_DISCOUNT,
         aggressive_profit_roll: bool = False,
+        enforce_cash_cap: bool | None = None,
     ) -> SizingDecision:
         """Size the largest valid share count whose stop-out loss (incl. fees/tax) fits budget."""
         normalize_tw_symbol(symbol)
@@ -454,6 +473,7 @@ class IntradayRiskEngine:
             raise ValueError(f"board_lot must be a positive integer, got {board_lot!r}")
         _require_fee_discount(fee_discount)
 
+        use_cash_cap = self.enforce_cash_cap if enforce_cash_cap is None else enforce_cash_cap
         profit_rolling_active = aggressive_profit_roll and self.state.realized_pnl > _ZERO
 
         if self.state.halted:
@@ -513,8 +533,29 @@ class IntradayRiskEngine:
             )
 
         unit = 1 if allow_odd_lot else board_lot
+
+        def _required_cash(qty: int) -> Decimal:
+            notional = entry_price * Decimal(qty)
+            return notional + calculate_leg_commission(notional, fee_discount)
+
+        cash_cap = self.available_cash
+        if use_cash_cap and (cash_cap <= _ZERO or _required_cash(unit) > cash_cap):
+            return SizingDecision(
+                approved=False,
+                shares=0,
+                lots=0,
+                risk_budget=risk_budget,
+                estimated_max_loss=_ZERO,
+                cost_adjusted_be=None,
+                profit_rolling_active=profit_rolling_active,
+                reject_reason="INSUFFICIENT_CASH_FOR_MIN_UNIT",
+            )
+
         per_share_price_risk = abs(entry_price - stop_price)
         max_units = int(risk_budget // (per_share_price_risk * Decimal(unit)))
+        if use_cash_cap:
+            max_units_cash = int(cash_cap // (entry_price * Decimal(unit)))
+            max_units = min(max_units, max_units_cash)
         if max_units <= 0:
             return SizingDecision(
                 approved=False,
@@ -531,10 +572,12 @@ class IntradayRiskEngine:
         hi = max_units
         while lo < hi:
             mid = (lo + hi + 1) // 2
+            mid_shares = mid * unit
             mid_loss = -calculate_trade_pnl(
-                side, entry_price, stop_price, mid * unit, fee_discount
+                side, entry_price, stop_price, mid_shares, fee_discount
             )[2]
-            if mid_loss <= risk_budget:
+            fits_cash = (not use_cash_cap) or (_required_cash(mid_shares) <= cash_cap)
+            if mid_loss <= risk_budget and fits_cash:
                 lo = mid
             else:
                 hi = mid - 1
@@ -552,6 +595,8 @@ class IntradayRiskEngine:
             )
 
         shares = lo * unit
+        notional = entry_price * Decimal(shares)
+        required_cash = _required_cash(shares)
         estimated_max_loss = -calculate_trade_pnl(
             side, entry_price, stop_price, shares, fee_discount
         )[2]
@@ -577,26 +622,40 @@ class IntradayRiskEngine:
             estimated_max_loss=estimated_max_loss,
             cost_adjusted_be=be_price,
             profit_rolling_active=profit_rolling_active,
+            notional=notional,
+            required_cash=required_cash,
         )
 
-    def register_open_risk(self, symbol: str, max_loss: Decimal) -> None:
-        """Reserve worst-case stop-out risk for an open symbol position."""
+    def register_open_risk(
+        self,
+        symbol: str,
+        max_loss: Decimal,
+        *,
+        notional: Decimal = _ZERO,
+    ) -> None:
+        """Reserve worst-case stop-out risk (and optional cash notional) for an open symbol."""
         norm = normalize_tw_symbol(symbol)
         _require_non_negative_decimal("max_loss", max_loss)
-        if self.state.halted and max_loss > _ZERO:
+        _require_non_negative_decimal("notional", notional)
+        if self.state.halted and (max_loss > _ZERO or notional > _ZERO):
             raise ValueError("DAILY_LOSS_HALT active; cannot register new open risk")
         if max_loss == _ZERO:
             self.state.open_risk_by_symbol.pop(norm, None)
         else:
             self.state.open_risk_by_symbol[norm] = max_loss
+        if notional == _ZERO:
+            self.state.open_notional_by_symbol.pop(norm, None)
+        else:
+            self.state.open_notional_by_symbol[norm] = notional
 
     def record_closed_trade(self, symbol: str, net_pnl: Decimal) -> DailySessionRiskState:
-        """Apply realized net PnL, clear open risk, and enforce monotone ``DAILY_LOSS_HALT``."""
+        """Apply realized net PnL, clear open risk/notional, and enforce ``DAILY_LOSS_HALT``."""
         norm = normalize_tw_symbol(symbol)
         _require_finite_decimal("net_pnl", net_pnl)
 
         self.state.realized_pnl += net_pnl
         self.state.open_risk_by_symbol.pop(norm, None)
+        self.state.open_notional_by_symbol.pop(norm, None)
         self.state.trades_closed += 1
 
         daily_loss_limit = self.state.starting_equity * self.state.daily_max_loss_pct

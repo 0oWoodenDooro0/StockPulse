@@ -49,11 +49,15 @@ class AppSettings(BaseSettings):
         extra="ignore",
     )
 
-    strategy_mode: StrategyMode = StrategyMode.SWING
+    strategy_mode: StrategyMode = StrategyMode.INTRADAY
     fugle_api_key: str = ""
     discord_webhook_url: str = ""
     data_dir: Path = Path(".data")
-    symbols: str = "0050,2330,2317,2308,2454"
+    symbols: str = "2303,2609,2337,2618,2356"
+    candidate_symbols: str = (
+        "0050,2303,2609,2337,2618,2356,3481,2353,1605,2324,2409,2610,2884,2891,2887"
+    )
+    auto_select_symbols: bool = True
 
     account_equity: Decimal = Field(default=Decimal("100000"), gt=Decimal("0"))
     broker_fee_discount: Decimal = Field(
@@ -61,9 +65,21 @@ class AppSettings(BaseSettings):
         gt=Decimal("0"),
         le=Decimal("1"),
     )
-    allow_short: bool = False
-    allow_odd_lot: bool = True
+    allow_short: bool = True
+    allow_odd_lot: bool = False
     odd_lot_min_commission: Decimal = Field(default=Decimal("1"), ge=Decimal("0"))
+
+    intraday_risk_pct: Decimal = Field(
+        default=Decimal("0.01"),
+        gt=Decimal("0"),
+        le=Decimal("1"),
+    )
+    intraday_daily_max_loss_pct: Decimal = Field(
+        default=Decimal("0.02"),
+        gt=Decimal("0"),
+        le=Decimal("1"),
+    )
+    enforce_cash_cap: bool = True
 
     swing_risk_pct: Decimal = Field(
         default=Decimal("0.01"),
@@ -87,6 +103,8 @@ class AppSettings(BaseSettings):
     @field_validator(
         "account_equity",
         "broker_fee_discount",
+        "intraday_risk_pct",
+        "intraday_daily_max_loss_pct",
         "odd_lot_min_commission",
         "swing_risk_pct",
         "swing_max_drawdown_pct",
@@ -101,3 +119,10 @@ class AppSettings(BaseSettings):
     def symbol_list(self) -> list[str]:
         """Return deduplicated normalized Taiwan symbols preserving order."""
         return dedupe_tw_symbols([raw for raw in self.symbols.split(",") if raw.strip()])
+
+    @property
+    def candidate_symbol_list(self) -> list[str]:
+        """Return deduplicated candidate symbols for daily pre-market screening."""
+        return dedupe_tw_symbols(
+            [raw for raw in self.candidate_symbols.split(",") if raw.strip()]
+        )
