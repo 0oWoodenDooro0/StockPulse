@@ -162,8 +162,14 @@ def _restore_swing_position(
             board_lot=meta.board_lot,
             odd_lot_min_commission=settings.odd_lot_min_commission,
         )
-    except ValueError:
-        cost_adjusted_be = pos.entry_price
+    except ValueError as exc:
+        logger.warning(
+            "status=DEGRADED restore_swing_position symbol=%s "
+            "cause=cost_adjusted_be_unreachable error=%s",
+            pos.symbol,
+            exc,
+        )
+        raise
     engine.restore_open_position(
         entry_price=pos.entry_price,
         stop_price=pos.stop_price,
@@ -911,8 +917,9 @@ def _process_swing_live_events(
                         retest_swing_high=event.retest_extreme,
                     )
                     entry_times[event.symbol] = event.timestamp
-                    journal.upsert_open_position(pos, source="SWING_LIVE")
-                    journal.upsert_portfolio_state(risk_engine.state, mode="swing")
+                    with journal.transaction():
+                        journal.upsert_open_position(pos, source="SWING_LIVE")
+                        journal.upsert_portfolio_state(risk_engine.state, mode="swing")
 
         elif event.event_type == SignalEventType.MOVE_TO_BE:
             pos = risk_engine.state.open_positions.get(event.symbol)
@@ -927,16 +934,18 @@ def _process_swing_live_events(
                     new_risk_amount=Decimal("0"),
                 )
                 engine.update_stop_price(new_stop, moved_to_be=True)
-                journal.upsert_open_position(updated, source="SWING_LIVE")
-                journal.upsert_portfolio_state(risk_engine.state, mode="swing")
+                with journal.transaction():
+                    journal.upsert_open_position(updated, source="SWING_LIVE")
+                    journal.upsert_portfolio_state(risk_engine.state, mode="swing")
 
         elif event.event_type == SignalEventType.STOP_BREACHED_T0_LOCKED:
             pos = risk_engine.state.open_positions.get(event.symbol)
             if pos is not None:
                 updated = pos.model_copy(update={"t0_stop_breached": True})
                 risk_engine.state.open_positions[event.symbol] = updated
-                journal.upsert_open_position(updated, source="SWING_LIVE")
-                journal.upsert_portfolio_state(risk_engine.state, mode="swing")
+                with journal.transaction():
+                    journal.upsert_open_position(updated, source="SWING_LIVE")
+                    journal.upsert_portfolio_state(risk_engine.state, mode="swing")
 
         elif event.event_type in _SWING_EXIT_EVENTS:
             pos = risk_engine.state.open_positions.get(event.symbol)
@@ -961,6 +970,7 @@ def _process_swing_live_events(
                         event.symbol,
                         exc,
                     )
+                    _restore_swing_position(engine, pos, meta, settings)
                 else:
                     engine.mark_position_closed()
                     entry_time = entry_times.pop(
@@ -971,28 +981,29 @@ def _process_swing_live_events(
                     notes = f"orderflow_mode={event.orderflow_mode.value}"
                     if event.reason:
                         notes = f"{notes};reason={event.reason}"
-                    journal.record_trade(
-                        JournalTradeRecord(
-                            trade_date=exit_date,
-                            symbol=event.symbol,
-                            side=TradeSide.LONG,
-                            mode="SWING_LIVE",
-                            entry_time=entry_time,
-                            exit_time=event.timestamp,
-                            entry_price=pos.entry_price,
-                            exit_price=event.price,
-                            stop_price=pos.stop_price,
-                            shares=pos.shares,
-                            gross_pnl=gross,
-                            fees_and_tax=fees,
-                            net_pnl=net,
-                            r_multiple=r_mult,
-                            exit_reason=event.event_type.value,
-                            notes=notes,
+                    with journal.transaction():
+                        journal.record_trade(
+                            JournalTradeRecord(
+                                trade_date=exit_date,
+                                symbol=event.symbol,
+                                side=TradeSide.LONG,
+                                mode="SWING_LIVE",
+                                entry_time=entry_time,
+                                exit_time=event.timestamp,
+                                entry_price=pos.entry_price,
+                                exit_price=event.price,
+                                stop_price=pos.stop_price,
+                                shares=pos.shares,
+                                gross_pnl=gross,
+                                fees_and_tax=fees,
+                                net_pnl=net,
+                                r_multiple=r_mult,
+                                exit_reason=event.event_type.value,
+                                notes=notes,
+                            )
                         )
-                    )
-                    journal.delete_open_position(event.symbol)
-                    journal.upsert_portfolio_state(risk_engine.state, mode="swing")
+                        journal.delete_open_position(event.symbol)
+                        journal.upsert_portfolio_state(risk_engine.state, mode="swing")
                     if risk_engine.state.halted and not halted_notified:
                         halted_notified = True
                         journal.record_signal_event(

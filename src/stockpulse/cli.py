@@ -128,13 +128,6 @@ def _load_swing_engine(
     return load_swing_risk_engine(journal, settings)
 
 
-def _swing_fee_kwargs(settings: AppSettings) -> dict[str, object]:
-    return {
-        "board_lot": BOARD_LOT_SHARES,
-        "odd_lot_min_commission": settings.odd_lot_min_commission,
-    }
-
-
 @position_app.command("list")
 def position_list() -> None:
     """Show open Cash Swing positions and the swing risk summary."""
@@ -163,7 +156,8 @@ def position_list() -> None:
                 settings.broker_fee_discount,
                 day_trade=False,
                 symbol=pos.symbol,
-                **_swing_fee_kwargs(settings),  # type: ignore[arg-type]
+                board_lot=BOARD_LOT_SHARES,
+                odd_lot_min_commission=settings.odd_lot_min_commission,
             )
             be_text = str(be)
         except ValueError:
@@ -244,7 +238,6 @@ def position_open(
         else datetime.now(TAIPEI_TZ).date()
     )
 
-    fee_kwargs = _swing_fee_kwargs(settings)
     buy_commission = calculate_leg_commission(
         entry_price * Decimal(shares),
         settings.broker_fee_discount,
@@ -260,7 +253,8 @@ def position_open(
         settings.broker_fee_discount,
         day_trade=False,
         symbol=norm_symbol,
-        **fee_kwargs,  # type: ignore[arg-type]
+        board_lot=BOARD_LOT_SHARES,
+        odd_lot_min_commission=settings.odd_lot_min_commission,
     )[2]
     cost_adjusted_be = compute_cost_adjusted_be(
         TradeSide.LONG,
@@ -269,7 +263,8 @@ def position_open(
         settings.broker_fee_discount,
         day_trade=False,
         symbol=norm_symbol,
-        **fee_kwargs,  # type: ignore[arg-type]
+        board_lot=BOARD_LOT_SHARES,
+        odd_lot_min_commission=settings.odd_lot_min_commission,
     )
 
     position = OpenSwingPosition(
@@ -291,8 +286,9 @@ def position_open(
             typer.echo(f"Error: {exc}", err=True)
             raise typer.Exit(code=1) from exc
         source = "TREND_EXTENSION" if trend_extension else "MANUAL"
-        journal.upsert_open_position(position, source=source)
-        journal.upsert_portfolio_state(engine.state, mode="swing")
+        with journal.transaction():
+            journal.upsert_open_position(position, source=source)
+            journal.upsert_portfolio_state(engine.state, mode="swing")
 
     typer.echo(
         f"Opened {norm_symbol}: {shares} @ {entry_price}, stop {stop_price}, "
@@ -332,7 +328,6 @@ def position_close(
             typer.echo(f"Error: no open swing position for {norm_symbol}.", err=True)
             raise typer.Exit(code=1)
 
-        fee_kwargs = _swing_fee_kwargs(settings)
         gross_pnl, fees_and_tax, net_pnl = calculate_trade_pnl(
             TradeSide.LONG,
             position.entry_price,
@@ -341,7 +336,8 @@ def position_close(
             settings.broker_fee_discount,
             day_trade=False,
             symbol=norm_symbol,
-            **fee_kwargs,  # type: ignore[arg-type]
+            board_lot=BOARD_LOT_SHARES,
+            odd_lot_min_commission=settings.odd_lot_min_commission,
         )
 
         try:
@@ -351,31 +347,32 @@ def position_close(
             typer.echo(f"Error: {exc}", err=True)
             raise typer.Exit(code=1) from exc
 
-        journal.record_trade(
-            JournalTradeRecord(
-                trade_date=parsed_exit_date,
-                symbol=norm_symbol,
-                side=TradeSide.LONG,
-                mode="SWING_LIVE",
-                entry_time=datetime.combine(
-                    position.entry_date, datetime.min.time(), tzinfo=TAIPEI_TZ
-                ),
-                exit_time=datetime.combine(
-                    parsed_exit_date, datetime.min.time(), tzinfo=TAIPEI_TZ
-                ),
-                entry_price=position.entry_price,
-                exit_price=parsed_exit_price,
-                stop_price=position.stop_price,
-                shares=position.shares,
-                gross_pnl=gross_pnl,
-                fees_and_tax=fees_and_tax,
-                net_pnl=net_pnl,
-                exit_reason=reason,
-                notes="Cash Swing cross-day close",
+        with journal.transaction():
+            journal.record_trade(
+                JournalTradeRecord(
+                    trade_date=parsed_exit_date,
+                    symbol=norm_symbol,
+                    side=TradeSide.LONG,
+                    mode="SWING_LIVE",
+                    entry_time=datetime.combine(
+                        position.entry_date, datetime.min.time(), tzinfo=TAIPEI_TZ
+                    ),
+                    exit_time=datetime.combine(
+                        parsed_exit_date, datetime.min.time(), tzinfo=TAIPEI_TZ
+                    ),
+                    entry_price=position.entry_price,
+                    exit_price=parsed_exit_price,
+                    stop_price=position.stop_price,
+                    shares=position.shares,
+                    gross_pnl=gross_pnl,
+                    fees_and_tax=fees_and_tax,
+                    net_pnl=net_pnl,
+                    exit_reason=reason,
+                    notes="Cash Swing cross-day close",
+                )
             )
-        )
-        journal.delete_open_position(norm_symbol)
-        journal.upsert_portfolio_state(engine.state, mode="swing")
+            journal.delete_open_position(norm_symbol)
+            journal.upsert_portfolio_state(engine.state, mode="swing")
         state = engine.state
 
     typer.echo(

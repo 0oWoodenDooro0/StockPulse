@@ -939,3 +939,119 @@ def test_cli_swing_mode_flags_backtest_output_and_journal_modes(
         (StrategyMode.SWING, SwingRiskEngine),
         (StrategyMode.INTRADAY, IntradayRiskEngine),
     ]
+
+
+def test_restore_swing_position_logs_degraded_and_raises_on_be_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from stockpulse.engine.swing_machine import SwingAuctionEngine
+    from stockpulse.engine.volume_profile import VolumeProfile
+    from stockpulse.runner import _restore_swing_position
+
+    vp = VolumeProfile(
+        bins={Decimal("98"): 100, Decimal("100"): 300, Decimal("102"): 100},
+        poc=Decimal("100"),
+        vah=Decimal("102"),
+        val=Decimal("98"),
+        total_volume=500,
+    )
+    engine = SwingAuctionEngine("2330", vp)
+    pos = OpenSwingPosition(
+        symbol="2330",
+        entry_date=date(2026, 1, 9),
+        entry_price=Decimal("105"),
+        stop_price=Decimal("105"),
+        shares=100,
+        cost_basis=Decimal("10505"),
+        risk_amount=Decimal("0"),
+    )
+    meta = TickerMeta(
+        symbol="2330",
+        name="TSMC",
+        reference_price=Decimal("105"),
+        limit_up_price=Decimal("115.5"),
+        limit_down_price=Decimal("94.5"),
+        board_lot=1000,
+    )
+
+    def _boom(*args, **kwargs):
+        raise ValueError("be unreachable")
+
+    monkeypatch.setattr("stockpulse.runner.compute_cost_adjusted_be", _boom)
+    with caplog.at_level("WARNING"), pytest.raises(ValueError, match="be unreachable"):
+        _restore_swing_position(engine, pos, meta, AppSettings())
+
+    assert "status=DEGRADED" in caplog.text
+    assert engine.active_position is None
+
+
+def test_process_swing_live_events_resyncs_engine_when_exit_rejected(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from stockpulse.engine.state_machine import SignalEvent
+    from stockpulse.engine.swing_machine import SwingAuctionEngine
+    from stockpulse.engine.volume_profile import VolumeProfile
+    from stockpulse.market.models import OrderflowMode
+    from stockpulse.runner import _process_swing_live_events
+
+    vp = VolumeProfile(
+        bins={Decimal("98"): 100, Decimal("100"): 300, Decimal("102"): 100},
+        poc=Decimal("100"),
+        vah=Decimal("102"),
+        val=Decimal("98"),
+        total_volume=500,
+    )
+    engine = SwingAuctionEngine("2330", vp)
+    risk = SwingRiskEngine(Decimal("100000"))
+    pos = OpenSwingPosition(
+        symbol="2330",
+        entry_date=date(2026, 1, 9),
+        entry_price=Decimal("105"),
+        stop_price=Decimal("100"),
+        shares=100,
+        cost_basis=Decimal("10505"),
+        risk_amount=Decimal("540"),
+    )
+    risk.register_open_position(pos)
+    # Simulate engine already having called mark_position_closed() when emitting an exit
+    engine.mark_position_closed()
+
+    meta = TickerMeta(
+        symbol="2330",
+        name="TSMC",
+        reference_price=Decimal("105"),
+        limit_up_price=Decimal("115.5"),
+        limit_down_price=Decimal("94.5"),
+        board_lot=1000,
+    )
+    same_day_exit = SignalEvent(
+        timestamp=datetime(2026, 1, 9, 10, 30, tzinfo=TAIPEI_TZ),
+        symbol="2330",
+        event_type=SignalEventType.STOP_LOSS,
+        side=TradeSide.LONG,
+        price=Decimal("100"),
+        orderflow_mode=OrderflowMode.TICK_AGGRESSOR,
+        stop_price=Decimal("100"),
+        reason="rejected_t0_test",
+    )
+
+    with IntradayJournal(tmp_path / "journal.db") as journal, caplog.at_level("WARNING"):
+        _process_swing_live_events(
+            [same_day_exit],
+            meta_by_symbol={"2330": meta},
+            engines={"2330": engine},
+            entry_times={},
+            emitted_events=[],
+            risk_engine=risk,
+            journal=journal,
+            notifier=DiscordNotifier(""),
+            settings=AppSettings(data_dir=tmp_path),
+            dry_run=True,
+            halted_notified=False,
+        )
+
+    assert "status=DEGRADED" in caplog.text
+    assert "2330" in risk.state.open_positions
+    assert engine.active_position is not None
+    assert engine.active_position.entry_price == Decimal("105")
+    assert engine.active_position.stop_price == Decimal("100")

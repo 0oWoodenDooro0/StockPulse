@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -112,8 +114,9 @@ class IntradayJournal:
         self.db_path = Path(db_path)
         if str(self.db_path) != ":memory:":
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self.db_path))
+        self._conn = sqlite3.connect(str(db_path))
         self._conn.row_factory = sqlite3.Row
+        self._in_transaction = 0
         self._init_schema()
 
     def _init_schema(self) -> None:
@@ -204,6 +207,29 @@ class IntradayJournal:
     def close(self) -> None:
         self._conn.close()
 
+    def _commit_if_not_in_tx(self) -> None:
+        if self._in_transaction == 0:
+            self._conn.commit()
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """Execute multiple journal writes atomically in a single SQLite transaction."""
+        is_outer = self._in_transaction == 0
+        if is_outer and not self._conn.in_transaction:
+            self._conn.execute("BEGIN")
+        self._in_transaction += 1
+        try:
+            yield
+        except BaseException:
+            self._in_transaction -= 1
+            if is_outer and self._conn.in_transaction:
+                self._conn.rollback()
+            raise
+        else:
+            self._in_transaction -= 1
+            if is_outer and self._conn.in_transaction:
+                self._conn.commit()
+
     def __enter__(self) -> IntradayJournal:
         return self
 
@@ -253,7 +279,7 @@ class IntradayJournal:
                 updated_at,
             ),
         )
-        self._conn.commit()
+        self._commit_if_not_in_tx()
 
     def get_daily_session(self, trade_date: date) -> DailySessionRiskState | None:
         """Load the stored ``DailySessionRiskState`` for ``trade_date``, if present."""
@@ -310,7 +336,7 @@ class IntradayJournal:
                 details_json,
             ),
         )
-        self._conn.commit()
+        self._commit_if_not_in_tx()
         return int(cursor.lastrowid or 0)
 
     def list_signal_events(
@@ -389,7 +415,7 @@ class IntradayJournal:
                 updated_at,
             ),
         )
-        self._conn.commit()
+        self._commit_if_not_in_tx()
 
     def get_open_position(self, symbol: str) -> OpenSwingPosition | None:
         """Return the stored swing position for ``symbol``, or ``None`` if absent."""
@@ -447,7 +473,7 @@ class IntradayJournal:
             "DELETE FROM open_positions WHERE symbol = ?",
             (normalize_tw_symbol(symbol),),
         )
-        self._conn.commit()
+        self._commit_if_not_in_tx()
         return cursor.rowcount > 0
 
     def upsert_portfolio_state(
@@ -494,7 +520,7 @@ class IntradayJournal:
                 updated_at,
             ),
         )
-        self._conn.commit()
+        self._commit_if_not_in_tx()
 
     def get_portfolio_state(self, *, mode: str = "swing") -> PortfolioRiskState | None:
         """Load the portfolio snapshot for ``mode``, hydrating open positions from the table."""
@@ -553,7 +579,7 @@ class IntradayJournal:
                 record.notes,
             ),
         )
-        self._conn.commit()
+        self._commit_if_not_in_tx()
         return int(cursor.lastrowid or 0)
 
     def list_trades(

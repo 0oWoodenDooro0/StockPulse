@@ -11,6 +11,7 @@ from typer.testing import CliRunner
 
 from stockpulse.cli import app
 from stockpulse.journal import IntradayJournal, JournalTradeRecord
+from stockpulse.market.models import TradeSide
 from stockpulse.risk.swing import (
     OpenSwingPosition,
     PortfolioRiskState,
@@ -40,16 +41,25 @@ def _position(
     )
 
 
-def _state(**overrides: object) -> PortfolioRiskState:
-    base: dict[str, object] = {
-        "starting_equity": Decimal("100000"),
-        "equity": Decimal("99000"),
-        "high_water_mark": Decimal("100000"),
-        "realized_pnl": Decimal("-1000"),
-        "trades_closed": 2,
-    }
-    base.update(overrides)
-    return PortfolioRiskState(**base)  # type: ignore[arg-type]
+def _state(
+    *,
+    starting_equity: Decimal = Decimal("100000"),
+    equity: Decimal = Decimal("99000"),
+    high_water_mark: Decimal = Decimal("100000"),
+    realized_pnl: Decimal = Decimal("-1000"),
+    trades_closed: int = 2,
+    halted: bool = False,
+    halt_reason: str | None = None,
+) -> PortfolioRiskState:
+    return PortfolioRiskState(
+        starting_equity=starting_equity,
+        equity=equity,
+        high_water_mark=high_water_mark,
+        realized_pnl=realized_pnl,
+        trades_closed=trades_closed,
+        halted=halted,
+        halt_reason=halt_reason,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -139,7 +149,7 @@ def test_existing_tables_untouched(tmp_path: Path) -> None:
         record = JournalTradeRecord(
             trade_date=date(2025, 1, 6),
             symbol="2330",
-            side="LONG",  # type: ignore[arg-type]
+            side=TradeSide.LONG,
             mode="SWING_LIVE",
             entry_time="2025-01-06T09:10:00",
             exit_time="2025-01-06T10:00:00",
@@ -158,6 +168,18 @@ def test_existing_tables_untouched(tmp_path: Path) -> None:
         trades = journal.list_trades(mode="SWING_LIVE")
         assert len(trades) == 1
         assert journal.list_open_positions() == []
+
+
+def test_journal_transaction_rolls_back_all_tables_on_error(tmp_path: Path) -> None:
+    db_path = tmp_path / "journal.db"
+    with IntradayJournal(db_path) as journal:
+        with pytest.raises(RuntimeError, match="simulated crash"), journal.transaction():
+            journal.upsert_open_position(_position())
+            journal.upsert_portfolio_state(_state(), mode="swing")
+            raise RuntimeError("simulated crash")
+
+        assert journal.list_open_positions() == []
+        assert journal.get_portfolio_state(mode="swing") is None
 
 
 # ---------------------------------------------------------------------------
