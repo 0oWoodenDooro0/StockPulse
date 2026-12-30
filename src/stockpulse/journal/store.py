@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -14,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from stockpulse.config import normalize_tw_symbol
 from stockpulse.market.models import TradeSide
 from stockpulse.risk.engine import DailySessionRiskState
+from stockpulse.risk.swing import OpenSwingPosition, PortfolioRiskState
 
 _TAIPEI_TZ = ZoneInfo("Asia/Taipei")
 _ZERO = Decimal("0")
@@ -111,8 +114,9 @@ class IntradayJournal:
         self.db_path = Path(db_path)
         if str(self.db_path) != ":memory:":
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self.db_path))
+        self._conn = sqlite3.connect(str(db_path))
         self._conn.row_factory = sqlite3.Row
+        self._in_transaction = 0
         self._init_schema()
 
     def _init_schema(self) -> None:
@@ -167,12 +171,64 @@ class IntradayJournal:
                 ON trades (trade_date, mode);
             CREATE INDEX IF NOT EXISTS idx_signal_events_symbol_time
                 ON signal_events (symbol, timestamp);
+
+            CREATE TABLE IF NOT EXISTS open_positions (
+                symbol TEXT PRIMARY KEY,
+                entry_date TEXT NOT NULL,
+                entry_price TEXT NOT NULL,
+                stop_price TEXT NOT NULL,
+                shares INTEGER NOT NULL,
+                cost_basis TEXT NOT NULL,
+                risk_amount TEXT NOT NULL,
+                t0_stop_breached INTEGER NOT NULL,
+                target_price TEXT,
+                source TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS portfolio_state (
+                mode TEXT PRIMARY KEY,
+                starting_equity TEXT NOT NULL,
+                equity TEXT NOT NULL,
+                high_water_mark TEXT NOT NULL,
+                realized_pnl TEXT NOT NULL,
+                trades_closed INTEGER NOT NULL,
+                halted INTEGER NOT NULL,
+                halt_reason TEXT,
+                risk_pct TEXT NOT NULL,
+                max_positions INTEGER NOT NULL,
+                max_drawdown_pct TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             """
         )
         self._conn.commit()
 
     def close(self) -> None:
         self._conn.close()
+
+    def _commit_if_not_in_tx(self) -> None:
+        if self._in_transaction == 0:
+            self._conn.commit()
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """Execute multiple journal writes atomically in a single SQLite transaction."""
+        is_outer = self._in_transaction == 0
+        if is_outer and not self._conn.in_transaction:
+            self._conn.execute("BEGIN")
+        self._in_transaction += 1
+        try:
+            yield
+        except BaseException:
+            self._in_transaction -= 1
+            if is_outer and self._conn.in_transaction:
+                self._conn.rollback()
+            raise
+        else:
+            self._in_transaction -= 1
+            if is_outer and self._conn.in_transaction:
+                self._conn.commit()
 
     def __enter__(self) -> IntradayJournal:
         return self
@@ -223,7 +279,7 @@ class IntradayJournal:
                 updated_at,
             ),
         )
-        self._conn.commit()
+        self._commit_if_not_in_tx()
 
     def get_daily_session(self, trade_date: date) -> DailySessionRiskState | None:
         """Load the stored ``DailySessionRiskState`` for ``trade_date``, if present."""
@@ -280,7 +336,7 @@ class IntradayJournal:
                 details_json,
             ),
         )
-        self._conn.commit()
+        self._commit_if_not_in_tx()
         return int(cursor.lastrowid or 0)
 
     def list_signal_events(
@@ -321,6 +377,179 @@ class IntradayJournal:
             for r in rows
         ]
 
+    def upsert_open_position(
+        self, position: OpenSwingPosition, *, source: str = "MANUAL"
+    ) -> None:
+        """Persist a cross-day swing position using exact text-encoded ``Decimal`` values."""
+        updated_at = datetime.now(_TAIPEI_TZ).isoformat()
+        self._conn.execute(
+            """
+            INSERT INTO open_positions (
+                symbol, entry_date, entry_price, stop_price, shares,
+                cost_basis, risk_amount, t0_stop_breached, target_price,
+                source, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(symbol) DO UPDATE SET
+                entry_date = excluded.entry_date,
+                entry_price = excluded.entry_price,
+                stop_price = excluded.stop_price,
+                shares = excluded.shares,
+                cost_basis = excluded.cost_basis,
+                risk_amount = excluded.risk_amount,
+                t0_stop_breached = excluded.t0_stop_breached,
+                target_price = excluded.target_price,
+                source = excluded.source,
+                updated_at = excluded.updated_at
+            """,
+            (
+                position.symbol,
+                position.entry_date.isoformat(),
+                str(position.entry_price),
+                str(position.stop_price),
+                position.shares,
+                str(position.cost_basis),
+                str(position.risk_amount),
+                int(position.t0_stop_breached),
+                str(position.target_price) if position.target_price is not None else None,
+                source,
+                updated_at,
+            ),
+        )
+        self._commit_if_not_in_tx()
+
+    def get_open_position(self, symbol: str) -> OpenSwingPosition | None:
+        """Return the stored swing position for ``symbol``, or ``None`` if absent."""
+        row = self._conn.execute(
+            """
+            SELECT symbol, entry_date, entry_price, stop_price, shares,
+                   cost_basis, risk_amount, t0_stop_breached, target_price
+            FROM open_positions
+            WHERE symbol = ?
+            """,
+            (normalize_tw_symbol(symbol),),
+        ).fetchone()
+        if row is None:
+            return None
+        return OpenSwingPosition(
+            symbol=row["symbol"],
+            entry_date=date.fromisoformat(row["entry_date"]),
+            entry_price=Decimal(row["entry_price"]),
+            stop_price=Decimal(row["stop_price"]),
+            shares=int(row["shares"]),
+            cost_basis=Decimal(row["cost_basis"]),
+            risk_amount=Decimal(row["risk_amount"]),
+            t0_stop_breached=bool(row["t0_stop_breached"]),
+            target_price=Decimal(row["target_price"]) if row["target_price"] else None,
+        )
+
+    def list_open_positions(self) -> list[OpenSwingPosition]:
+        """Return all stored swing positions ordered by ``entry_date`` then symbol."""
+        rows = self._conn.execute(
+            """
+            SELECT symbol, entry_date, entry_price, stop_price, shares,
+                   cost_basis, risk_amount, t0_stop_breached, target_price
+            FROM open_positions
+            ORDER BY entry_date ASC, symbol ASC
+            """
+        ).fetchall()
+        return [
+            OpenSwingPosition(
+                symbol=row["symbol"],
+                entry_date=date.fromisoformat(row["entry_date"]),
+                entry_price=Decimal(row["entry_price"]),
+                stop_price=Decimal(row["stop_price"]),
+                shares=int(row["shares"]),
+                cost_basis=Decimal(row["cost_basis"]),
+                risk_amount=Decimal(row["risk_amount"]),
+                t0_stop_breached=bool(row["t0_stop_breached"]),
+                target_price=Decimal(row["target_price"]) if row["target_price"] else None,
+            )
+            for row in rows
+        ]
+
+    def delete_open_position(self, symbol: str) -> bool:
+        """Remove a stored swing position; return ``True`` if a row was deleted."""
+        cursor = self._conn.execute(
+            "DELETE FROM open_positions WHERE symbol = ?",
+            (normalize_tw_symbol(symbol),),
+        )
+        self._commit_if_not_in_tx()
+        return cursor.rowcount > 0
+
+    def upsert_portfolio_state(
+        self, state: PortfolioRiskState, *, mode: str = "swing"
+    ) -> None:
+        """Persist cross-day portfolio risk snapshot keyed by ``mode``.
+
+        ``open_positions`` is derived from the ``open_positions`` table on read,
+        so it is intentionally not serialized here.
+        """
+        updated_at = datetime.now(_TAIPEI_TZ).isoformat()
+        self._conn.execute(
+            """
+            INSERT INTO portfolio_state (
+                mode, starting_equity, equity, high_water_mark, realized_pnl,
+                trades_closed, halted, halt_reason, risk_pct,
+                max_positions, max_drawdown_pct, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(mode) DO UPDATE SET
+                starting_equity = excluded.starting_equity,
+                equity = excluded.equity,
+                high_water_mark = excluded.high_water_mark,
+                realized_pnl = excluded.realized_pnl,
+                trades_closed = excluded.trades_closed,
+                halted = excluded.halted,
+                halt_reason = excluded.halt_reason,
+                risk_pct = excluded.risk_pct,
+                max_positions = excluded.max_positions,
+                max_drawdown_pct = excluded.max_drawdown_pct,
+                updated_at = excluded.updated_at
+            """,
+            (
+                mode,
+                str(state.starting_equity),
+                str(state.equity),
+                str(state.high_water_mark),
+                str(state.realized_pnl),
+                state.trades_closed,
+                int(state.halted),
+                state.halt_reason,
+                str(state.risk_pct),
+                state.max_positions,
+                str(state.max_drawdown_pct),
+                updated_at,
+            ),
+        )
+        self._commit_if_not_in_tx()
+
+    def get_portfolio_state(self, *, mode: str = "swing") -> PortfolioRiskState | None:
+        """Load the portfolio snapshot for ``mode``, hydrating open positions from the table."""
+        row = self._conn.execute(
+            """
+            SELECT starting_equity, equity, high_water_mark, realized_pnl,
+                   trades_closed, halted, halt_reason, risk_pct,
+                   max_positions, max_drawdown_pct
+            FROM portfolio_state
+            WHERE mode = ?
+            """,
+            (mode,),
+        ).fetchone()
+        if row is None:
+            return None
+        return PortfolioRiskState(
+            starting_equity=Decimal(row["starting_equity"]),
+            equity=Decimal(row["equity"]),
+            high_water_mark=Decimal(row["high_water_mark"]),
+            realized_pnl=Decimal(row["realized_pnl"]),
+            open_positions={pos.symbol: pos for pos in self.list_open_positions()},
+            trades_closed=int(row["trades_closed"]),
+            halted=bool(row["halted"]),
+            halt_reason=row["halt_reason"],
+            risk_pct=Decimal(row["risk_pct"]),
+            max_positions=int(row["max_positions"]),
+            max_drawdown_pct=Decimal(row["max_drawdown_pct"]),
+        )
+
     def record_trade(self, record: JournalTradeRecord) -> int:
         """Persist a completed intraday trade record and return its row id."""
         cursor = self._conn.execute(
@@ -350,7 +579,7 @@ class IntradayJournal:
                 record.notes,
             ),
         )
-        self._conn.commit()
+        self._commit_if_not_in_tx()
         return int(cursor.lastrowid or 0)
 
     def list_trades(

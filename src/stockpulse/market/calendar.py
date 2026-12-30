@@ -50,6 +50,20 @@ class TWSessionCalendar:
         prev = self._cal.previous_session(ts)
         return prev.date()
 
+    def previous_n_trading_days(self, ref_date: date, n: int) -> list[date]:
+        """Return the ``n`` XTAI trading days strictly before ``ref_date``, ascending."""
+        if n <= 0:
+            raise ValueError(f"n must be strictly positive, got {n}")
+        cursor = ref_date - timedelta(days=1)
+        while not self.is_trading_day(cursor):
+            cursor -= timedelta(days=1)
+        days = [cursor]
+        for _ in range(n - 1):
+            cursor = self.previous_trading_day(cursor)
+            days.append(cursor)
+        days.reverse()
+        return days
+
     def trading_days_between(self, start: date, end: date) -> list[date]:
         if start > end:
             return []

@@ -20,6 +20,9 @@ from stockpulse.risk.engine import (
     DAY_TRADE_TAX_RATE,
     DEFAULT_BASE_RISK_PCT,
     DEFAULT_DAILY_MAX_LOSS_PCT,
+    DEFAULT_ODD_LOT_MIN_COMMISSION,
+    EQUITY_SELL_TAX_RATE,
+    ETF_SELL_TAX_RATE,
     MIN_COMMISSION,
     DailySessionRiskState,
     IntradayRiskEngine,
@@ -27,8 +30,10 @@ from stockpulse.risk.engine import (
     calculate_day_trade_tax,
     calculate_leg_commission,
     calculate_roundtrip_cost,
+    calculate_sell_tax,
     calculate_trade_pnl,
     compute_cost_adjusted_be,
+    is_tw_etf_symbol,
 )
 
 
@@ -43,8 +48,161 @@ def test_statutory_constants_are_exact_decimals() -> None:
     assert str(DEFAULT_BASE_RISK_PCT) == "0.0025"
     assert isinstance(DEFAULT_DAILY_MAX_LOSS_PCT, Decimal)
     assert str(DEFAULT_DAILY_MAX_LOSS_PCT) == "0.02"
+    assert isinstance(DEFAULT_ODD_LOT_MIN_COMMISSION, Decimal)
+    assert str(DEFAULT_ODD_LOT_MIN_COMMISSION) == "1"
+    assert isinstance(EQUITY_SELL_TAX_RATE, Decimal)
+    assert str(EQUITY_SELL_TAX_RATE) == "0.003"
+    assert isinstance(ETF_SELL_TAX_RATE, Decimal)
+    assert str(ETF_SELL_TAX_RATE) == "0.001"
     assert isinstance(BOARD_LOT_SHARES, int)
     assert BOARD_LOT_SHARES == 1000
+
+
+def test_is_tw_etf_symbol_and_non_day_trade_tax_and_odd_lot_fees() -> None:
+    assert is_tw_etf_symbol("0050") is True
+    assert is_tw_etf_symbol(" 00631l ") is True
+    assert is_tw_etf_symbol("00878") is True
+    assert is_tw_etf_symbol("2330") is False
+    assert is_tw_etf_symbol("2317") is False
+    with pytest.raises(ValueError):
+        is_tw_etf_symbol("2330!")
+
+    # Odd-lot commission uses NT$ 1 floor vs board-lot NT$ 20 floor
+    # 1,000 * 0.001425 * 0.28 = 0.399 -> ceil = 1
+    assert calculate_leg_commission(Decimal("1000"), Decimal("0.28"), is_odd_lot=True) == Decimal(
+        "1"
+    )
+    assert calculate_leg_commission(Decimal("1000"), Decimal("0.28"), is_odd_lot=False) == Decimal(
+        "20"
+    )
+    # 18,000 * 0.001425 * 0.28 = 7.182 -> ceil = 8 (odd lot) vs 20 (board lot)
+    assert calculate_leg_commission(Decimal("18000"), Decimal("0.28"), is_odd_lot=True) == Decimal(
+        "8"
+    )
+    assert calculate_leg_commission(
+        Decimal("1000"), Decimal("0.28"), is_odd_lot=True, odd_lot_min_commission=Decimal("5")
+    ) == Decimal("5")
+    assert calculate_leg_commission(
+        Decimal("0"), Decimal("0.28"), is_odd_lot=True
+    ) == Decimal("0")
+
+    # Statutory sell tax with ROUND_CEILING
+    assert calculate_sell_tax(Decimal("100000"), day_trade=True) == Decimal("150")
+    assert calculate_sell_tax(Decimal("100000"), day_trade=False, symbol="2330") == Decimal("300")
+    assert calculate_sell_tax(Decimal("100001"), day_trade=False, symbol="2330") == Decimal("301")
+    assert calculate_sell_tax(Decimal("100000"), day_trade=False, symbol="0050") == Decimal("100")
+    assert calculate_sell_tax(Decimal("100001"), day_trade=False, symbol="0050") == Decimal("101")
+    assert calculate_sell_tax(Decimal("100000"), day_trade=False) == Decimal("300")
+    assert calculate_sell_tax(Decimal("0"), day_trade=False, symbol="0050") == Decimal("0")
+
+    # Round-trip odd-lot ETF vs regular stock (day_trade=False)
+    # 100 shares @ 180 -> buy/sell notional = 18,000, comm = 8 each
+    # ETF 0050 tax = ceil(18000 * 0.001) = 18 -> total = 34
+    # Stock 2330 tax = ceil(18000 * 0.003) = 54 -> total = 70
+    assert (
+        calculate_roundtrip_cost(
+            Decimal("180"),
+            Decimal("180"),
+            100,
+            TradeSide.LONG,
+            Decimal("0.28"),
+            day_trade=False,
+            symbol="0050",
+        )
+        == Decimal("34")
+    )
+    assert (
+        calculate_roundtrip_cost(
+            Decimal("180"),
+            Decimal("180"),
+            100,
+            TradeSide.LONG,
+            Decimal("0.28"),
+            day_trade=False,
+            symbol="2330",
+        )
+        == Decimal("70")
+    )
+
+    # Boundary: 999 shares uses odd-lot floor (8); 1000 shares uses board-lot floor (20)
+    # 999 @ 20 = 19,980 -> comm ceil(7.97202)=8; tax (0050) ceil(19.98)=20 -> 8+8+20=36
+    # 1000 @ 20 = 20,000 -> comm max(20, 8)=20; tax (0050) ceil(20.0)=20 -> 20+20+20=60
+    assert calculate_roundtrip_cost(
+        Decimal("20"),
+        Decimal("20"),
+        999,
+        TradeSide.LONG,
+        Decimal("0.28"),
+        day_trade=False,
+        symbol="0050",
+    ) == Decimal("36")
+    assert calculate_roundtrip_cost(
+        Decimal("20"),
+        Decimal("20"),
+        1000,
+        TradeSide.LONG,
+        Decimal("0.28"),
+        day_trade=False,
+        symbol="0050",
+    ) == Decimal("60")
+
+    # Cost-adjusted BE in non-day-trade mode
+    # 2330 100 shares @ 100 (0.28): comm=4+4, tax=30 -> cost=38 -> 100.5 gross=50, fees=4+5+31=40
+    # net = 10 >= 0; 100.0 net = -38 < 0
+    be_stock = compute_cost_adjusted_be(
+        TradeSide.LONG,
+        Decimal("100"),
+        100,
+        Decimal("0.28"),
+        day_trade=False,
+        symbol="2330",
+    )
+    assert be_stock == Decimal("100.5")
+    assert (
+        calculate_trade_pnl(
+            TradeSide.LONG,
+            Decimal("100"),
+            be_stock,
+            100,
+            Decimal("0.28"),
+            day_trade=False,
+            symbol="2330",
+        )[2]
+        == Decimal("10")
+    )
+    # 0050 100 shares @ 100 (0.28): comm=4+4, tax=10 -> cost=18 -> 100.5 net = 50 - (4+5+11) = 30
+    be_etf = compute_cost_adjusted_be(
+        TradeSide.LONG,
+        Decimal("100"),
+        100,
+        Decimal("0.28"),
+        day_trade=False,
+        symbol="0050",
+    )
+    assert be_etf == Decimal("100.5")
+    assert (
+        calculate_trade_pnl(
+            TradeSide.LONG,
+            Decimal("100"),
+            be_etf,
+            100,
+            Decimal("0.28"),
+            day_trade=False,
+            symbol="0050",
+        )[2]
+        == Decimal("30")
+    )
+
+    with pytest.raises(ValueError):
+        calculate_leg_commission(
+            Decimal("1000"), Decimal("0.28"), is_odd_lot=True, odd_lot_min_commission=Decimal("-1")
+        )
+    with pytest.raises(ValueError):
+        calculate_sell_tax(Decimal("1000"), day_trade=False, symbol="BAD!")
+    with pytest.raises(ValueError):
+        calculate_roundtrip_cost(
+            Decimal("100"), Decimal("100"), 100, TradeSide.LONG, board_lot=0
+        )
 
 
 def test_commission_and_tax_conservative_ceiling_and_minimum() -> None:

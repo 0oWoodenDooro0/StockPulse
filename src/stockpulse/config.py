@@ -3,12 +3,20 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from decimal import Decimal
+from enum import StrEnum
 from pathlib import Path
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _TW_SYMBOL_RE = re.compile(r"^[0-9A-Z]+$")
+
+
+class StrategyMode(StrEnum):
+    """Supported execution strategy modes."""
+
+    SWING = "swing"
+    INTRADAY = "intraday"
 
 
 def normalize_tw_symbol(symbol: str) -> str:
@@ -41,19 +49,34 @@ class AppSettings(BaseSettings):
         extra="ignore",
     )
 
+    strategy_mode: StrategyMode = StrategyMode.SWING
     fugle_api_key: str = ""
     discord_webhook_url: str = ""
     data_dir: Path = Path(".data")
-    symbols: str = "2330,2317,2454,2308,2382"
+    symbols: str = "0050,2330,2317,2308,2454"
 
-    account_equity: Decimal = Field(default=Decimal("1000000"), gt=Decimal("0"))
+    account_equity: Decimal = Field(default=Decimal("100000"), gt=Decimal("0"))
     broker_fee_discount: Decimal = Field(
         default=Decimal("0.28"),
         gt=Decimal("0"),
         le=Decimal("1"),
     )
-    allow_short: bool = True
-    allow_odd_lot: bool = False
+    allow_short: bool = False
+    allow_odd_lot: bool = True
+    odd_lot_min_commission: Decimal = Field(default=Decimal("1"), ge=Decimal("0"))
+
+    swing_risk_pct: Decimal = Field(
+        default=Decimal("0.01"),
+        gt=Decimal("0"),
+        le=Decimal("1"),
+    )
+    swing_max_positions: int = Field(default=3, ge=1)
+    swing_max_drawdown_pct: Decimal = Field(
+        default=Decimal("0.06"),
+        gt=Decimal("0"),
+        le=Decimal("1"),
+    )
+    swing_profile_days: int = Field(default=5, ge=1)
 
     fugle_rest_rpm: int = Field(default=50, ge=1, le=60)
     fugle_ws_max_symbols: int = Field(default=5, ge=1, le=5)
@@ -61,7 +84,13 @@ class AppSettings(BaseSettings):
     pre_market_lead_minutes: int = Field(default=10, ge=0, le=120)
     post_close_grace_minutes: int = Field(default=1, ge=0, le=30)
 
-    @field_validator("account_equity", "broker_fee_discount")
+    @field_validator(
+        "account_equity",
+        "broker_fee_discount",
+        "odd_lot_min_commission",
+        "swing_risk_pct",
+        "swing_max_drawdown_pct",
+    )
     @classmethod
     def _must_be_finite(cls, value: Decimal) -> Decimal:
         if not value.is_finite():

@@ -9,20 +9,24 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
 
-from stockpulse.config import AppSettings
-from stockpulse.engine.state_machine import SignalEvent
+from stockpulse.config import AppSettings, StrategyMode
+from stockpulse.engine.state_machine import SignalEvent, SymbolAuctionEngine
+from stockpulse.engine.swing_machine import SwingAuctionEngine
 from stockpulse.journal.store import IntradayJournal
 from stockpulse.market.calendar import TAIPEI_TZ, SessionWindow, TWSessionCalendar
 from stockpulse.market.fugle import LocalBarAggregator
 from stockpulse.notify.discord import DiscordNotifier
 from stockpulse.risk.engine import DailySessionRiskState, IntradayRiskEngine
+from stockpulse.risk.swing import PortfolioRiskState, SwingRiskEngine
 from stockpulse.runner import (
     _OpenLiveTrade,
     _process_live_events,
     _process_live_trade_step,
+    _process_swing_live_trade_step,
     _RestClientProtocol,
     _StreamClientProtocol,
     bootstrap_watch_session,
+    load_swing_risk_engine,
 )
 
 logger = logging.getLogger(__name__)
@@ -157,20 +161,36 @@ async def run_trading_session(
     calendar: TWSessionCalendar,
     journal: IntradayJournal,
     notifier: DiscordNotifier,
-    previous_risk_state: DailySessionRiskState | None = None,
+    previous_risk_state: DailySessionRiskState | PortfolioRiskState | None = None,
     dry_run: bool = False,
     aggressive_profit_roll: bool = False,
     stop_event: asyncio.Event | None = None,
     clock: ClockFn = _default_clock,
     sleep: SleepFn = asyncio.sleep,
-) -> tuple[SessionSummary, DailySessionRiskState]:
+) -> tuple[SessionSummary, DailySessionRiskState | PortfolioRiskState]:
     """Supervise one XTAI trading session from pre-market bootstrap through EOD summary."""
-    risk_engine = _init_session_risk_engine(
-        window.trade_date,
-        settings=settings,
-        journal=journal,
-        previous_risk_state=previous_risk_state,
-    )
+    is_swing = settings.strategy_mode == StrategyMode.SWING
+    intraday_risk_engine: IntradayRiskEngine | None = None
+    swing_risk_engine: SwingRiskEngine | None = None
+    if is_swing:
+        swing_risk_engine = load_swing_risk_engine(journal, settings)
+        journal.upsert_portfolio_state(swing_risk_engine.state, mode="swing")
+        current_state: DailySessionRiskState | PortfolioRiskState = swing_risk_engine.state
+        open_positions = swing_risk_engine.state.open_positions
+    else:
+        prev_daily = (
+            previous_risk_state
+            if isinstance(previous_risk_state, DailySessionRiskState)
+            else None
+        )
+        intraday_risk_engine = _init_session_risk_engine(
+            window.trade_date,
+            settings=settings,
+            journal=journal,
+            previous_risk_state=prev_daily,
+        )
+        current_state = intraday_risk_engine.state
+        open_positions = None
 
     bootstrapped = None
     bootstrap_backoff = _INITIAL_BACKOFF_SECONDS
@@ -181,12 +201,12 @@ async def run_trading_session(
                     trade_date=window.trade_date,
                     bootstrapped_symbols=[],
                     degraded_symbols=list(validated_symbols),
-                    trades_closed=risk_engine.state.trades_closed,
-                    net_pnl=risk_engine.state.realized_pnl,
-                    halted=risk_engine.state.halted,
+                    trades_closed=current_state.trades_closed,
+                    net_pnl=current_state.realized_pnl,
+                    halted=current_state.halted,
                     completed_session=False,
                 ),
-                risk_engine.state,
+                current_state,
             )
 
         candidate = bootstrap_watch_session(
@@ -195,6 +215,7 @@ async def run_trading_session(
             settings=settings,
             rest_client=rest_client,
             calendar=calendar,
+            open_positions=open_positions,
         )
         if candidate.engines:
             bootstrapped = candidate
@@ -204,10 +225,11 @@ async def run_trading_session(
             "status=DEGRADED supervisor_bootstrap trade_date=%s cause=no_symbols_bootstrapped",
             window.trade_date.isoformat(),
         )
+        profile_label = "前週滾動價值區" if is_swing else "前日價值區"
         notifier.send_payload(
             notifier.format_system_alert_embed(
                 "盤前初始化失敗",
-                "所有監控標的均無法完成前日價值區初始化，將於退避後自動重試。",
+                f"所有監控標的均無法完成{profile_label}初始化，將於退避後自動重試。",
                 level="ERROR",
                 fields=[
                     ("交易日期", window.trade_date.isoformat()),
@@ -230,12 +252,12 @@ async def run_trading_session(
                     trade_date=window.trade_date,
                     bootstrapped_symbols=[],
                     degraded_symbols=list(validated_symbols),
-                    trades_closed=risk_engine.state.trades_closed,
-                    net_pnl=risk_engine.state.realized_pnl,
-                    halted=risk_engine.state.halted,
+                    trades_closed=current_state.trades_closed,
+                    net_pnl=current_state.realized_pnl,
+                    halted=current_state.halted,
                     completed_session=False,
                 ),
-                risk_engine.state,
+                current_state,
             )
         bootstrap_backoff = min(bootstrap_backoff * 2, _MAX_BACKOFF_SECONDS)
 
@@ -245,15 +267,21 @@ async def run_trading_session(
                 trade_date=window.trade_date,
                 bootstrapped_symbols=[],
                 degraded_symbols=list(validated_symbols),
-                trades_closed=risk_engine.state.trades_closed,
-                net_pnl=risk_engine.state.realized_pnl,
-                halted=risk_engine.state.halted,
+                trades_closed=current_state.trades_closed,
+                net_pnl=current_state.realized_pnl,
+                halted=current_state.halted,
                 completed_session=_now_taipei(clock) >= window.market_close,
             ),
-            risk_engine.state,
+            current_state,
         )
 
     engines = bootstrapped.engines
+    intraday_engines: dict[str, SymbolAuctionEngine] = {
+        sym: eng for sym, eng in engines.items() if isinstance(eng, SymbolAuctionEngine)
+    }
+    swing_engines: dict[str, SwingAuctionEngine] = {
+        sym: eng for sym, eng in engines.items() if isinstance(eng, SwingAuctionEngine)
+    }
     meta_by_symbol = bootstrapped.meta_by_symbol
     last_prices = dict(bootstrapped.last_prices)
     degraded_symbols = [r.symbol for r in bootstrapped.rows if r.degraded_reason]
@@ -263,24 +291,26 @@ async def run_trading_session(
         notifier.format_session_start_embed(
             window.trade_date,
             bootstrapped.rows,
-            risk_state=risk_engine.state,
+            risk_state=current_state,
             resumed=resumed,
         ),
         dry_run=dry_run,
     )
 
-    aggregator = LocalBarAggregator((1, 5))
+    aggregator = LocalBarAggregator((15, 60) if is_swing else (1, 5))
     open_trades: dict[str, _OpenLiveTrade] = {}
+    swing_entry_times: dict[str, datetime] = {}
     emitted_events: list[SignalEvent] = []
-    halted_notified = risk_engine.state.halted
-    eod_flattened = False
+    halted_notified = current_state.halted
+    # In Cash Swing mode the 13:15 wall-clock flatten guard is permanently disabled.
+    eod_flattened = is_swing
 
     def enforce_eod_flatten(ts: datetime) -> None:
         nonlocal halted_notified, eod_flattened
-        if eod_flattened:
+        if is_swing or eod_flattened or intraday_risk_engine is None:
             return
         flatten_events: list[SignalEvent] = []
-        for sym, engine in engines.items():
+        for sym, engine in intraday_engines.items():
             fallback_price = (
                 open_trades[sym].entry_price
                 if sym in open_trades
@@ -294,10 +324,10 @@ async def run_trading_session(
             halted_notified = _process_live_events(
                 flatten_events,
                 meta_by_symbol=meta_by_symbol,
-                engines=engines,
+                engines=intraday_engines,
                 open_trades=open_trades,
                 emitted_events=emitted_events,
-                risk_engine=risk_engine,
+                risk_engine=intraday_risk_engine,
                 journal=journal,
                 notifier=notifier,
                 settings=settings,
@@ -380,21 +410,37 @@ async def run_trading_session(
                     if trade.symbol not in engines:
                         continue
                     last_prices[trade.symbol] = trade.price
-                    halted_notified = _process_live_trade_step(
-                        trade,
-                        aggregator=aggregator,
-                        meta_by_symbol=meta_by_symbol,
-                        engines=engines,
-                        open_trades=open_trades,
-                        emitted_events=emitted_events,
-                        risk_engine=risk_engine,
-                        journal=journal,
-                        notifier=notifier,
-                        settings=settings,
-                        dry_run=dry_run,
-                        aggressive_profit_roll=aggressive_profit_roll,
-                        halted_notified=halted_notified,
-                    )
+                    if is_swing and swing_risk_engine is not None:
+                        halted_notified = _process_swing_live_trade_step(
+                            trade,
+                            aggregator=aggregator,
+                            meta_by_symbol=meta_by_symbol,
+                            engines=swing_engines,
+                            entry_times=swing_entry_times,
+                            emitted_events=emitted_events,
+                            risk_engine=swing_risk_engine,
+                            journal=journal,
+                            notifier=notifier,
+                            settings=settings,
+                            dry_run=dry_run,
+                            halted_notified=halted_notified,
+                        )
+                    elif intraday_risk_engine is not None:
+                        halted_notified = _process_live_trade_step(
+                            trade,
+                            aggregator=aggregator,
+                            meta_by_symbol=meta_by_symbol,
+                            engines=intraday_engines,
+                            open_trades=open_trades,
+                            emitted_events=emitted_events,
+                            risk_engine=intraday_risk_engine,
+                            journal=journal,
+                            notifier=notifier,
+                            settings=settings,
+                            dry_run=dry_run,
+                            aggressive_profit_roll=aggressive_profit_roll,
+                            halted_notified=halted_notified,
+                        )
                     continue
 
                 # Deadline fired while waiting for next trade; enforce EOD flatten or close.
@@ -473,10 +519,18 @@ async def run_trading_session(
 
     completed_session = not stopped_early and _now_taipei(clock) >= window.market_close
     if completed_session:
-        enforce_eod_flatten(_now_taipei(clock))
-        day_trades = [
-            t for t in journal.list_trades(mode="LIVE") if t.trade_date == window.trade_date
-        ]
+        if is_swing and swing_risk_engine is not None:
+            journal.upsert_portfolio_state(swing_risk_engine.state, mode="swing")
+            day_trades = [
+                t
+                for t in journal.list_trades(mode="SWING_LIVE")
+                if t.trade_date == window.trade_date
+            ]
+        else:
+            enforce_eod_flatten(_now_taipei(clock))
+            day_trades = [
+                t for t in journal.list_trades(mode="LIVE") if t.trade_date == window.trade_date
+            ]
         day_events = [
             ev
             for ev in journal.list_signal_events()
@@ -486,7 +540,7 @@ async def run_trading_session(
         notifier.send_payload(
             notifier.format_eod_summary_embed(
                 window.trade_date,
-                risk_state=risk_engine.state,
+                risk_state=current_state,
                 signal_counts=signal_counts,
                 trades=day_trades,
             ),
@@ -499,12 +553,12 @@ async def run_trading_session(
             bootstrapped_symbols=list(engines),
             degraded_symbols=degraded_symbols,
             events=emitted_events,
-            trades_closed=risk_engine.state.trades_closed,
-            net_pnl=risk_engine.state.realized_pnl,
-            halted=risk_engine.state.halted,
+            trades_closed=current_state.trades_closed,
+            net_pnl=current_state.realized_pnl,
+            halted=current_state.halted,
             completed_session=completed_session,
         ),
-        risk_engine.state,
+        current_state,
     )
 
 
@@ -535,7 +589,7 @@ async def run_serve(
 
     summaries: list[SessionSummary] = []
     last_completed_date: date | None = None
-    last_risk_state: DailySessionRiskState | None = None
+    last_risk_state: DailySessionRiskState | PortfolioRiskState | None = None
 
     while True:
         if stop_event is not None and stop_event.is_set():

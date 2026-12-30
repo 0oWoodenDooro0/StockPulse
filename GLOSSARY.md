@@ -1,6 +1,6 @@
 # StockPulse
 
-Taiwan equity (`XTAI`) short-term intraday analysis and risk management system built on Auction Market Theory, Volume Profile, and real-time Orderflow leading information.
+Taiwan equity (`XTAI`) intraday and multi-day Cash Swing analysis and risk management system built on Auction Market Theory, Volume Profile, and real-time Orderflow leading information.
 
 ## Auction Market & Volume Profile
 
@@ -93,5 +93,35 @@ The local SQLite ledger recording daily session resets, state-machine events, si
 _Avoid_: Portfolio file, prediction log
 
 **Trading-Day Supervisor**:
-The calendar-aware session lifecycle coordinator that activates before `XTAI` regular market open, enforces the `13:15` flatten window and post-close cutoff, emits lifecycle notifications, and idles across non-trading days.
+The calendar-aware session lifecycle coordinator that activates before `XTAI` regular market open, enforces the `13:15` flatten window (in `intraday` mode) and post-close cutoff, emits lifecycle notifications, and idles across non-trading days.
 _Avoid_: Cron job, polling daemon
+
+## Cash Swing & Small-Capital Portfolio
+
+**Cash Swing**:
+A long-only, cash-secured multi-day Taiwan equity strategy (`swing` mode) supporting odd-lot execution and overnight holds without margin or day-trade qualification.
+_Avoid_: Buy and hold, margin swing, day-trade override
+
+**Odd Lot**:
+Any Taiwan equity order quantity strictly below one `Board Lot` (`1` to `999` shares, `零股`), subject to a separate odd-lot minimum brokerage commission and ineligible for same-day day trading.
+_Avoid_: Fractional share, mini lot
+
+**Rolling Weekly Volume Profile**:
+A `Volume Profile` aggregated across the strictly completed prior five `XTAI` trading sessions (one trading week) to establish swing `POC`, `VAH`, and `VAL` without look-ahead bias.
+_Avoid_: Moving average band, arbitrary lookback window
+
+**T+1 Sellability**:
+The Taiwan non-day-trade settlement constraint prohibiting same-day sale of newly bought shares (`trade_date > entry_date`), queuing any `T+0` stop breach (`STOP_BREACHED_T0_LOCKED`) for exit at the next trading session's open.
+_Avoid_: Same-day stop, T+0 sell
+
+**Cash Buying Power**:
+The unencumbered TWD cash available for new `Cash Swing` entries (`equity - open_cost_basis`), capped per position at `equity / max_concurrent_positions` so total deployed capital never exceeds `100%` cash.
+_Avoid_: Margin power, credit limit
+
+**Portfolio Drawdown Halt**:
+A `Cash Swing` risk circuit breaker (`PORTFOLIO_DRAWDOWN_HALT`) triggered when portfolio equity drops at least `6.0%` from its High-Water Mark, blocking all new entries while keeping exits active for open positions.
+_Avoid_: Daily halt, soft warning
+
+**Statutory Sell Tax**:
+Taiwan's non-day-trade securities transaction tax applied on sell legs in `Cash Swing` mode (`0.30%` for regular stocks and `0.10%` for `00`-prefixed Taiwan ETFs), replacing the `0.15%` day-trade tax rate.
+_Avoid_: Flat tax, day-trade rate
