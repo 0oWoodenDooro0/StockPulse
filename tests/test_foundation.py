@@ -347,3 +347,21 @@ class TestDomainModels:
             can_buy_day_trade=True,
         )
         assert meta.can_day_trade is True
+
+
+def test_no_type_ignore_suppressions_in_src_or_tests() -> None:
+    """Prevent agents/PRs from silencing typing issues with `# type: ignore` comments."""
+    import re
+    import tokenize
+
+    repo_root = Path(__file__).resolve().parent.parent
+    pattern = re.compile(r"#\s*type:\s*ignore\b")
+    offenders: list[str] = []
+    for folder in ("src", "tests"):
+        for py_file in sorted((repo_root / folder).rglob("*.py")):
+            with py_file.open("rb") as fh:
+                for tok in tokenize.tokenize(fh.readline):
+                    if tok.type == tokenize.COMMENT and pattern.search(tok.string):
+                        rel = py_file.relative_to(repo_root)
+                        offenders.append(f"{rel}:{tok.start[0]}: {tok.string}")
+    assert offenders == [], f"Unexpected type-ignore comments found: {offenders}"
