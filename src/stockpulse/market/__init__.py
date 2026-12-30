@@ -7,6 +7,13 @@ from stockpulse.market.calendar import (
     SessionPhase,
     TWSessionCalendar,
 )
+from stockpulse.market.fugle import (
+    FugleAPIError,
+    FugleRestClient,
+    FugleStreamClient,
+    LocalBarAggregator,
+    TokenBucketRateLimiter,
+)
 from stockpulse.market.models import (
     AggressorSide,
     CandleBar,
@@ -28,6 +35,10 @@ __all__ = [
     "CLOSING_AUCTION_TIME",
     "CandleBar",
     "EOD_FLATTEN_TIME",
+    "FugleAPIError",
+    "FugleRestClient",
+    "FugleStreamClient",
+    "LocalBarAggregator",
     "OrderflowMode",
     "REGULAR_CLOSE_TIME",
     "REGULAR_OPEN_TIME",
@@ -35,6 +46,7 @@ __all__ = [
     "TAIPEI_TZ",
     "TWSessionCalendar",
     "TickerMeta",
+    "TokenBucketRateLimiter",
     "TradePrint",
     "TradeSide",
     "daily_price_limits",

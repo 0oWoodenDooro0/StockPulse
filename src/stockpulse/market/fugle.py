@@ -130,14 +130,23 @@ def _is_valid_trade_item(item: dict[str, Any]) -> bool:
     return int(size) > 0
 
 
-def _parse_trade_item(item: dict[str, Any]) -> TradePrint | None:
+def _parse_trade_item(
+    item: dict[str, Any], *, default_symbol: str | None = None
+) -> TradePrint | None:
     if not _is_valid_trade_item(item):
         return None
-    size = int(item["size"])
-    ts_raw = item.get("timestamp", item.get("ts"))
+    raw_size = item.get("size")
+    size = int(raw_size if raw_size is not None else item["volume"])
+    ts_raw = next(
+        (item[k] for k in ("time", "timestamp", "ts") if item.get(k) is not None),
+        None,
+    )
     timestamp = _parse_timestamp(ts_raw) if ts_raw is not None else datetime.now(TAIPEI_TZ)
+    sym = item.get("symbol") or default_symbol
+    if not sym:
+        return None
     return TradePrint(
-        symbol=str(item["symbol"]),
+        symbol=str(sym),
         timestamp=timestamp,
         price=Decimal(str(item["price"])),
         size=size,
@@ -150,9 +159,15 @@ def _parse_trade_item(item: dict[str, Any]) -> TradePrint | None:
 
 
 def _parse_candle_item(item: dict[str, Any], symbol: str, timeframe: int) -> CandleBar:
+    ts_raw = next(
+        (item[k] for k in ("date", "timestamp", "time", "ts") if item.get(k) is not None),
+        None,
+    )
+    if ts_raw is None:
+        raise ValueError(f"Candle item missing date/timestamp field: {item!r}")
     return CandleBar(
         symbol=str(item.get("symbol", symbol)) or symbol,
-        timestamp=_parse_timestamp(item["timestamp"]),
+        timestamp=_parse_timestamp(ts_raw),
         timeframe_minutes=timeframe,
         open=Decimal(str(item["open"])),
         high=Decimal(str(item["high"])),
@@ -287,8 +302,8 @@ class FugleRestClient:
                 {
                     "timeframe": str(timeframe),
                     "sort": "asc",
-                    "startDate": start.isoformat(),
-                    "endDate": end.isoformat(),
+                    "from": start.isoformat(),
+                    "to": end.isoformat(),
                 },
             )
             if cache_path is not None:
@@ -342,7 +357,7 @@ class FugleRestClient:
             for item in items:
                 if not isinstance(item, dict) or not _is_valid_trade_item(item):
                     continue
-                trade = _parse_trade_item(item)
+                trade = _parse_trade_item(item, default_symbol=symbol)
                 if trade is not None:
                     trades.append(trade)
             if len(items) < page_size:

@@ -215,12 +215,12 @@ class TestFugleRestClient:
         def handler(request: httpx.Request) -> httpx.Response:
             assert request.url.params["timeframe"] == "5"
             assert request.url.params["sort"] == "asc"
-            seen_ranges.append((request.url.params["startDate"], request.url.params["endDate"]))
+            seen_ranges.append((request.url.params["from"], request.url.params["to"]))
             return _json_response(
                 {
                     "data": [
                         {
-                            "timestamp": "2024-01-02T09:00:00+08:00",
+                            "date": "2024-01-02T09:00:00+08:00",
                             "open": 500,
                             "high": 510,
                             "low": 495,
