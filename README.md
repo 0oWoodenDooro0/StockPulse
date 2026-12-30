@@ -1,48 +1,61 @@
 # StockPulse
 
-台美股短波段（1–5 個交易日）自訓練集成模型（LightGBM / CatBoost + PyTorch 時序模型 ONNX）與每日開盤後一小時 Gemini API 排程分析系統。
+台股（`XTAI`）確定性當沖盤中分析、即時 Orderflow 監控、風控與零前視偏差回測系統。架構建立於 **Auction Market Theory**（前日 Volume Profile + 即時 Orderflow，透過 Fugle MarketData Free API）與客觀統計門檻（無落後技術指標、無主觀常數、無機器學習或 LLM 管線）。
 
-- 設計文件：[docs/design/architecture.md](docs/design/architecture.md)
+- 架構設計：[docs/design/architecture.md](docs/design/architecture.md)
 - 領域術語：[GLOSSARY.md](GLOSSARY.md)
+- 架構決策紀錄：[docs/adr/](docs/adr/)
+
+## 環境變數設定（`.env`）
+
+所有設定皆透過環境變數（前綴 `STOCKPULSE_`）與 CLI 參數傳入，執行期狀態儲存於本地 SQLite（`.data/journal.db`），不使用 `.yaml` 設定檔。
+
+```bash
+STOCKPULSE_FUGLE_API_KEY=<your-fugle-api-key>
+STOCKPULSE_DISCORD_WEBHOOK_URL=<optional-discord-webhook-url>
+STOCKPULSE_DATA_DIR=.data
+STOCKPULSE_SYMBOLS=2330,2317,2454,2308,2382
+STOCKPULSE_ACCOUNT_EQUITY=1000000
+STOCKPULSE_BROKER_FEE_DISCOUNT=0.28
+STOCKPULSE_ALLOW_SHORT=true
+STOCKPULSE_ALLOW_ODD_LOT=false
+STOCKPULSE_FUGLE_REST_RPM=50
+STOCKPULSE_FUGLE_WS_MAX_SYMBOLS=5
+```
+
+## Fugle Free API 限制
+
+- **REST Token Bucket**：預設 `50 req/min`（上限 `60`），遇 `429`/`5xx` 執行指數退避並輸出 `status=DEGRADED` 警告日誌，搭配本地 JSON 快取。
+- **WebSocket 單一連線**：僅訂閱 `trades` 頻道，硬性上限 **5 檔標的**；本地 `LocalBarAggregator` 由非試撮成交明細聚合 `1m` / `5m` OHLCV K 線。
+- **回測模式標示**：歷史 `/historical/candles` 無逐筆買賣價，回測明確標示為 `OrderflowMode.BAR_PROXY`（即時串流為 `TICK_AGGRESSOR`）。
 
 ## Quick Start
 
 ```bash
 uv sync
-uv run stockcli init
+
+# 檢視台股交易日曆與盤中時段 (Asia/Taipei)
 uv run stockcli market status
-uv run stockcli watchlist list
-uv run stockcli portfolio show
+
+# 透過節流 REST 掃描自選股狀態（可搭配 --notify / --dry-run）
+uv run stockcli scan 2330 2317 2454 --dry-run --notify
+
+# 即時 WebSocket trades 監控（硬上限 <= 5 檔，支援 --dry-run 與 --aggressive-profit-roll）
+uv run stockcli watch 2330 2317 2454 2308 2382 --dry-run
+
+# 零前視偏差歷史回測（明確標示 Orderflow Mode: BAR_PROXY，可選 --record 寫入 SQLite）
+uv run stockcli backtest 2330 --start 2026-01-01 --end 2026-03-31 --record
+
+# 檢視 SQLite 當沖日誌統計與近期交易紀錄
+uv run stockcli journal --days 30 --mode LIVE
+uv run stockcli journal --mode BACKTEST
 ```
 
-## Training & Daily Advisory
+## 部署與驗證
+
+- **systemd 服務**：參考 [deploy/systemd/stockpulse-tw-watch.service](deploy/systemd/stockpulse-tw-watch.service)，將 `.env` 與 `.venv` 置於 `/opt/stockpulse` 後以 systemd 啟動。
+- **靜態檢查與測試**：
 
 ```bash
-# 透過 google-colab-cli 租用 Colab GPU 進行 Walk-Forward 訓練（--dry-run 可先預覽指令）
-uv run stockcli train --market tw --gpu L4 --dry-run
-uv run stockcli train --market all --gpu L4
-
-# 或於本機 CPU 訓練測試
-uv run stockcli train --market us --local
-
-# 開盤後一小時推論、確定性風控、兩階段 Gemini 分析與 Discord 推播
-uv run stockcli run --market tw --dry-run
-uv run stockcli run --market us
-
-# 檢視 SQLite 預測日誌之滾動績效與漂移監控
-uv run stockcli report --market tw --window 20
-
-# 與 GCS 雙向同步設定、預測日誌與正式版模型權重
-uv run stockcli sync push --include-journal --include-artifacts
-uv run stockcli sync pull --include-journal --include-artifacts
-```
-
-## Container & GCP Deployment
-
-```bash
-# 輕量 CPU 推論容器（僅含 inference + gcs，不含 PyTorch）
-docker build -t stockpulse:latest .
-
-# 部署 Cloud Run Jobs + 雙時區 Cloud Scheduler (Asia/Taipei 10:00 / America/New_York 10:30)
-PROJECT_ID=<gcp-project> GCS_BUCKET=<gcs-bucket> ./deploy/gcp_setup.sh
+uv run ruff check src tests && uv run pytest
 ```

@@ -1,0 +1,22 @@
+[Unit]
+Description=StockPulse Taiwan (XTAI) Intraday Auction Market & Orderflow Watcher
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/stockpulse
+EnvironmentFile=/opt/stockpulse/.env
+ExecStart=/opt/stockpulse/.venv/bin/stockcli watch
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/stockpulse/.data
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -1,241 +1,473 @@
 from __future__ import annotations
 
-from decimal import Decimal
-from enum import StrEnum
+from datetime import date
+from decimal import ROUND_CEILING, Decimal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from stockpulse.config import (
-    HoldingPosition,
-    Market,
-    PortfolioConfig,
-    RiskConfig,
-    normalize_symbol,
-)
+from stockpulse.config import normalize_tw_symbol
+from stockpulse.market.models import TradeSide
+from stockpulse.market.ticks import round_to_tick, step_ticks
 
+COMMISSION_RATE = Decimal("0.001425")
+MIN_COMMISSION = Decimal("20")
+DAY_TRADE_TAX_RATE = Decimal("0.0015")
+DEFAULT_BASE_RISK_PCT = Decimal("0.0025")
+DEFAULT_DAILY_MAX_LOSS_PCT = Decimal("0.02")
+DEFAULT_FEE_DISCOUNT = Decimal("0.28")
+BOARD_LOT_SHARES = 1000
 
-class RiskFlag(StrEnum):
-    STOP_LOSS_BREACHED = "STOP_LOSS_BREACHED"
-    TRAILING_STOP_HIT = "TRAILING_STOP_HIT"
-    OVERWEIGHT = "OVERWEIGHT"
-
-
-class TradeResult(BaseModel):
-    holding: HoldingPosition | None
-    realized_pnl: Decimal
+_ZERO = Decimal("0")
+_ONE = Decimal("1")
 
 
-class PositionRiskAssessment(BaseModel):
-    market: Market
-    symbol: str
-    currency: str
-    shares: Decimal
-    avg_cost: Decimal
-    current_price: Decimal
-    market_value: Decimal
-    total_cost: Decimal
-    unrealized_pnl: Decimal
-    unrealized_pnl_pct: Decimal
-    position_weight: Decimal | None
-    peak_price: Decimal
-    drawdown_from_peak_pct: Decimal
-    distance_to_stop_loss_pct: Decimal
-    flags: list[RiskFlag] = Field(default_factory=list)
-    forbid_add: bool = False
+def _require_positive_decimal(name: str, value: Decimal) -> Decimal:
+    if not isinstance(value, Decimal) or not value.is_finite() or value <= _ZERO:
+        raise ValueError(f"{name} must be a finite strictly positive Decimal, got {value!r}")
+    return value
 
 
-def _validate_positive(name: str, value: Decimal) -> None:
-    if not value.is_finite() or value <= Decimal("0"):
-        raise ValueError(f"{name} must be a finite strictly positive number, got {value}")
+def _require_non_negative_decimal(name: str, value: Decimal) -> Decimal:
+    if not isinstance(value, Decimal) or not value.is_finite() or value < _ZERO:
+        raise ValueError(f"{name} must be a finite non-negative Decimal, got {value!r}")
+    return value
 
 
-def _validate_non_negative(name: str, value: Decimal) -> None:
-    if not value.is_finite() or value < Decimal("0"):
-        raise ValueError(f"{name} must be a finite non-negative number, got {value}")
+def _require_finite_decimal(name: str, value: Decimal) -> Decimal:
+    if not isinstance(value, Decimal) or not value.is_finite():
+        raise ValueError(f"{name} must be a finite Decimal, got {value!r}")
+    return value
 
 
-def apply_buy(
-    portfolio: PortfolioConfig,
-    market: Market,
-    symbol: str,
-    shares: Decimal,
-    price: Decimal,
-    fee: Decimal = Decimal("0"),
-    name: str = "",
-) -> tuple[PortfolioConfig, HoldingPosition]:
-    """Record a long equity buy using moving weighted average cost basis."""
-    norm_symbol = normalize_symbol(symbol)
-    _validate_positive("shares", shares)
-    _validate_positive("price", price)
-    _validate_non_negative("fee", fee)
+def _require_fraction(name: str, value: Decimal) -> Decimal:
+    if not isinstance(value, Decimal) or not value.is_finite() or value <= _ZERO or value > _ONE:
+        raise ValueError(f"{name} must be a finite Decimal in (0, 1], got {value!r}")
+    return value
 
-    existing = portfolio.find(market, norm_symbol)
-    cost_added = shares * price + fee
 
-    if existing is None:
-        new_shares = shares
-        new_total_cost = cost_added
-        new_avg_cost = new_total_cost / new_shares
-        updated = HoldingPosition(
-            market=market,
-            symbol=norm_symbol,
-            name=name.strip(),
-            shares=new_shares,
-            avg_cost=new_avg_cost,
-            total_cost=new_total_cost,
-            peak_price=price,
-            currency=market.default_currency,
-        )
-        new_holdings = [*portfolio.holdings, updated]
+def _require_fee_discount(fee_discount: Decimal) -> Decimal:
+    return _require_fraction("fee_discount", fee_discount)
+
+
+def _require_positive_shares(shares: int) -> int:
+    if not isinstance(shares, int) or isinstance(shares, bool) or shares <= 0:
+        raise ValueError(f"shares must be a positive integer, got {shares!r}")
+    return shares
+
+
+def _is_valid_positive_price(value: Decimal) -> bool:
+    return isinstance(value, Decimal) and value.is_finite() and value > _ZERO
+
+
+def calculate_leg_commission(
+    notional: Decimal,
+    fee_discount: Decimal = DEFAULT_FEE_DISCOUNT,
+) -> Decimal:
+    """Compute conservative whole-TWD brokerage commission for one execution leg.
+
+    Uses ``ROUND_CEILING`` so risk sizing and Cost-Adjusted Break-Even never
+    underestimate trading costs.
+    """
+    _require_non_negative_decimal("notional", notional)
+    _require_fee_discount(fee_discount)
+    if notional == _ZERO:
+        return _ZERO
+    raw = (notional * COMMISSION_RATE * fee_discount).quantize(_ONE, rounding=ROUND_CEILING)
+    return max(MIN_COMMISSION, raw)
+
+
+def calculate_day_trade_tax(sell_notional: Decimal) -> Decimal:
+    """Compute conservative whole-TWD ``0.15%`` Taiwan day-trade securities tax on sell leg."""
+    _require_non_negative_decimal("sell_notional", sell_notional)
+    if sell_notional == _ZERO:
+        return _ZERO
+    return (sell_notional * DAY_TRADE_TAX_RATE).quantize(_ONE, rounding=ROUND_CEILING)
+
+
+def calculate_roundtrip_cost(
+    entry_price: Decimal,
+    exit_price: Decimal,
+    shares: int,
+    side: TradeSide,
+    fee_discount: Decimal = DEFAULT_FEE_DISCOUNT,
+) -> Decimal:
+    """Compute total round-trip commission (both legs) plus sell-leg day-trade tax."""
+    _require_positive_decimal("entry_price", entry_price)
+    _require_positive_decimal("exit_price", exit_price)
+    _require_positive_shares(shares)
+    _require_fee_discount(fee_discount)
+
+    share_qty = Decimal(shares)
+    if side is TradeSide.LONG:
+        buy_notional = entry_price * share_qty
+        sell_notional = exit_price * share_qty
+    elif side is TradeSide.SHORT:
+        sell_notional = entry_price * share_qty
+        buy_notional = exit_price * share_qty
     else:
-        new_shares = existing.shares + shares
-        new_total_cost = existing.total_cost + cost_added
-        new_avg_cost = new_total_cost / new_shares
-        new_peak = max(existing.peak_price, price) if existing.peak_price is not None else price
-        updated = existing.model_copy(
-            update={
-                "name": name.strip() or existing.name,
-                "shares": new_shares,
-                "avg_cost": new_avg_cost,
-                "total_cost": new_total_cost,
-                "peak_price": new_peak,
-            }
+        raise ValueError(f"Unsupported TradeSide: {side!r}")
+
+    return (
+        calculate_leg_commission(buy_notional, fee_discount)
+        + calculate_leg_commission(sell_notional, fee_discount)
+        + calculate_day_trade_tax(sell_notional)
+    )
+
+
+def calculate_trade_pnl(
+    side: TradeSide,
+    entry_price: Decimal,
+    exit_price: Decimal,
+    shares: int,
+    fee_discount: Decimal = DEFAULT_FEE_DISCOUNT,
+) -> tuple[Decimal, Decimal, Decimal]:
+    """Return ``(gross_pnl, fees_and_tax, net_pnl)`` using exact ``Decimal`` arithmetic."""
+    _require_positive_decimal("entry_price", entry_price)
+    _require_positive_decimal("exit_price", exit_price)
+    _require_positive_shares(shares)
+    _require_fee_discount(fee_discount)
+
+    share_qty = Decimal(shares)
+    if side is TradeSide.LONG:
+        gross_pnl = (exit_price - entry_price) * share_qty
+    elif side is TradeSide.SHORT:
+        gross_pnl = (entry_price - exit_price) * share_qty
+    else:
+        raise ValueError(f"Unsupported TradeSide: {side!r}")
+
+    fees_and_tax = calculate_roundtrip_cost(entry_price, exit_price, shares, side, fee_discount)
+    return gross_pnl, fees_and_tax, gross_pnl - fees_and_tax
+
+
+def compute_cost_adjusted_be(
+    side: TradeSide,
+    entry_price: Decimal,
+    shares: int,
+    fee_discount: Decimal = DEFAULT_FEE_DISCOUNT,
+) -> Decimal:
+    """Return the tightest valid TW tick price where net round-trip PnL is ``>= 0``.
+
+    Rounds outward (``>= entry_price`` for ``LONG``, ``<= entry_price`` for ``SHORT``)
+    accounting for both legs' brokerage commissions and the ``0.15%`` day-trade tax.
+    """
+    _require_positive_decimal("entry_price", entry_price)
+    _require_positive_shares(shares)
+    _require_fee_discount(fee_discount)
+
+    share_qty = Decimal(shares)
+    if side is TradeSide.LONG:
+        min_cost = calculate_roundtrip_cost(entry_price, entry_price, shares, side, fee_discount)
+        candidate = round_to_tick(entry_price + (min_cost / share_qty), "up")
+        while calculate_trade_pnl(side, entry_price, candidate, shares, fee_discount)[2] < _ZERO:
+            candidate = step_ticks(candidate, 1)
+        return candidate
+
+    if side is TradeSide.SHORT:
+        entry_notional = entry_price * share_qty
+        min_cost = (
+            calculate_leg_commission(entry_notional, fee_discount)
+            + calculate_day_trade_tax(entry_notional)
+            + MIN_COMMISSION
         )
-        new_holdings = [
-            updated if (h.market is market and h.symbol == norm_symbol) else h
-            for h in portfolio.holdings
-        ]
-
-    return PortfolioConfig(holdings=new_holdings), updated
-
-
-def apply_sell(
-    portfolio: PortfolioConfig,
-    market: Market,
-    symbol: str,
-    shares: Decimal,
-    price: Decimal,
-    fee: Decimal = Decimal("0"),
-) -> tuple[PortfolioConfig, TradeResult]:
-    """Record a long-only equity sell using proportional moving weighted average cost removal."""
-    norm_symbol = normalize_symbol(symbol)
-    _validate_positive("shares", shares)
-    _validate_positive("price", price)
-    _validate_non_negative("fee", fee)
-
-    existing = portfolio.find(market, norm_symbol)
-    if existing is None:
-        raise ValueError(f"Cannot sell {market.value}:{norm_symbol}: no active holding")
-    if shares > existing.shares:
-        raise ValueError(
-            f"Oversell rejected for {market.value}:{norm_symbol}: "
-            f"requested {shares} > held {existing.shares}"
-        )
-
-    net_proceeds = shares * price - fee
-    if shares == existing.shares:
-        cost_removed = existing.total_cost
-        realized_pnl = net_proceeds - cost_removed
-        new_holdings = [
-            h for h in portfolio.holdings if not (h.market is market and h.symbol == norm_symbol)
-        ]
-        return PortfolioConfig(holdings=new_holdings), TradeResult(
-            holding=None, realized_pnl=realized_pnl
-        )
-
-    cost_removed = (existing.total_cost * shares) / existing.shares
-    realized_pnl = net_proceeds - cost_removed
-    remaining_shares = existing.shares - shares
-    remaining_cost = existing.total_cost - cost_removed
-    updated = existing.model_copy(
-        update={
-            "shares": remaining_shares,
-            "total_cost": remaining_cost,
-            "avg_cost": remaining_cost / remaining_shares,
-        }
-    )
-    new_holdings = [
-        updated if (h.market is market and h.symbol == norm_symbol) else h
-        for h in portfolio.holdings
-    ]
-    return PortfolioConfig(holdings=new_holdings), TradeResult(
-        holding=updated, realized_pnl=realized_pnl
-    )
-
-
-def evaluate_position_risk(
-    holding: HoldingPosition,
-    current_price: Decimal,
-    total_market_value: Decimal,
-    risk_config: RiskConfig,
-) -> PositionRiskAssessment:
-    """Deterministically evaluate unrealized PnL, weight, drawdown, and hard risk guardrails."""
-    _validate_positive("current_price", current_price)
-    _validate_non_negative("total_market_value", total_market_value)
-
-    rule = risk_config.rule_for(holding.market, holding.symbol)
-    market_value = holding.shares * current_price
-    unrealized_pnl = market_value - holding.total_cost
-    unrealized_pnl_pct = (
-        unrealized_pnl / holding.total_cost if holding.total_cost > Decimal("0") else Decimal("0")
-    )
-
-    peak_price = (
-        max(holding.peak_price, current_price)
-        if holding.peak_price is not None
-        else current_price
-    )
-    drawdown_from_peak_pct = (current_price - peak_price) / peak_price
-    distance_to_stop_loss_pct = unrealized_pnl_pct - rule.stop_loss_pct
-    position_weight = (
-        market_value / total_market_value if total_market_value > Decimal("0") else None
-    )
-
-    flags: list[RiskFlag] = []
-    if unrealized_pnl_pct <= rule.stop_loss_pct:
-        flags.append(RiskFlag.STOP_LOSS_BREACHED)
-    if drawdown_from_peak_pct <= rule.trailing_stop_pct:
-        flags.append(RiskFlag.TRAILING_STOP_HIT)
-    if position_weight is not None and position_weight > rule.max_position_weight:
-        flags.append(RiskFlag.OVERWEIGHT)
-
-    forbid_add = (
-        RiskFlag.STOP_LOSS_BREACHED in flags or RiskFlag.OVERWEIGHT in flags
-    )
-
-    return PositionRiskAssessment(
-        market=holding.market,
-        symbol=holding.symbol,
-        currency=holding.currency,
-        shares=holding.shares,
-        avg_cost=holding.avg_cost,
-        current_price=current_price,
-        market_value=market_value,
-        total_cost=holding.total_cost,
-        unrealized_pnl=unrealized_pnl,
-        unrealized_pnl_pct=unrealized_pnl_pct,
-        position_weight=position_weight,
-        peak_price=peak_price,
-        drawdown_from_peak_pct=drawdown_from_peak_pct,
-        distance_to_stop_loss_pct=distance_to_stop_loss_pct,
-        flags=flags,
-        forbid_add=forbid_add,
-    )
-
-
-def enforce_risk_guardrail(
-    action: str, assessment: PositionRiskAssessment
-) -> tuple[str, str | None]:
-    """Post-validate LLM-proposed portfolio action against deterministic risk guardrails."""
-    normalized = action.strip().upper()
-    if normalized == "ADD" and assessment.forbid_add:
-        if RiskFlag.STOP_LOSS_BREACHED in assessment.flags:
-            return (
-                "STOP_LOSS",
-                "Overridden by deterministic risk guardrail: STOP_LOSS_BREACHED forbids ADD.",
+        upper_price = entry_price - (min_cost / share_qty)
+        if upper_price <= _ZERO:
+            raise ValueError(
+                f"Cost-adjusted break-even is unreachable at a positive price for "
+                f"SHORT {shares} shares @ {entry_price}"
             )
-        return (
-            "HOLD",
-            "Overridden by deterministic risk guardrail: OVERWEIGHT forbids ADD.",
+        candidate = round_to_tick(upper_price, "down")
+        while calculate_trade_pnl(side, entry_price, candidate, shares, fee_discount)[2] < _ZERO:
+            try:
+                candidate = step_ticks(candidate, -1)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Cost-adjusted break-even is unreachable at a positive price for "
+                    f"SHORT {shares} shares @ {entry_price}"
+                ) from exc
+        return candidate
+
+    raise ValueError(f"Unsupported TradeSide: {side!r}")
+
+
+class SizingDecision(BaseModel):
+    """Result of deterministic intraday entry risk evaluation."""
+
+    model_config = ConfigDict(frozen=True)
+
+    approved: bool
+    shares: int = Field(ge=0)
+    lots: int = Field(ge=0)
+    risk_budget: Decimal
+    estimated_max_loss: Decimal
+    cost_adjusted_be: Decimal | None
+    profit_rolling_active: bool
+    reject_reason: str | None = None
+
+
+class DailySessionRiskState(BaseModel):
+    """Mutable session risk ledger reset strictly at each new trading date."""
+
+    trade_date: date
+    starting_equity: Decimal
+    realized_pnl: Decimal = _ZERO
+    open_risk_by_symbol: dict[str, Decimal] = Field(default_factory=dict)
+    trades_closed: int = Field(default=0, ge=0)
+    halted: bool = False
+    halt_reason: str | None = None
+    base_risk_pct: Decimal = DEFAULT_BASE_RISK_PCT
+    daily_max_loss_pct: Decimal = DEFAULT_DAILY_MAX_LOSS_PCT
+
+    @field_validator("starting_equity")
+    @classmethod
+    def _valid_starting_equity(cls, v: Decimal) -> Decimal:
+        return _require_positive_decimal("starting_equity", v)
+
+    @field_validator("realized_pnl")
+    @classmethod
+    def _valid_realized_pnl(cls, v: Decimal) -> Decimal:
+        return _require_finite_decimal("realized_pnl", v)
+
+    @field_validator("base_risk_pct", "daily_max_loss_pct")
+    @classmethod
+    def _valid_pct(cls, v: Decimal) -> Decimal:
+        return _require_fraction("risk_pct", v)
+
+
+class IntradayRiskEngine:
+    """Deterministic TW intraday risk manager implementing Daily Reset & Profit Rolling."""
+
+    def __init__(
+        self,
+        starting_equity: Decimal,
+        trade_date: date,
+        *,
+        base_risk_pct: Decimal = DEFAULT_BASE_RISK_PCT,
+        daily_max_loss_pct: Decimal = DEFAULT_DAILY_MAX_LOSS_PCT,
+        profit_roll_fraction: Decimal = _ONE,
+    ) -> None:
+        _require_positive_decimal("starting_equity", starting_equity)
+        _require_fraction("base_risk_pct", base_risk_pct)
+        _require_fraction("daily_max_loss_pct", daily_max_loss_pct)
+        _require_fraction("profit_roll_fraction", profit_roll_fraction)
+
+        self.profit_roll_fraction = profit_roll_fraction
+        self.state = DailySessionRiskState(
+            trade_date=trade_date,
+            starting_equity=starting_equity,
+            base_risk_pct=base_risk_pct,
+            daily_max_loss_pct=daily_max_loss_pct,
         )
-    return normalized, None
+
+    def reset_for_day(
+        self,
+        trade_date: date,
+        starting_equity: Decimal | None = None,
+    ) -> DailySessionRiskState:
+        """Reset intraday realized PnL, open risk, and halt status for a new trading day."""
+        equity = self.state.starting_equity if starting_equity is None else starting_equity
+        _require_positive_decimal("starting_equity", equity)
+        self.state = DailySessionRiskState(
+            trade_date=trade_date,
+            starting_equity=equity,
+            base_risk_pct=self.state.base_risk_pct,
+            daily_max_loss_pct=self.state.daily_max_loss_pct,
+        )
+        return self.state
+
+    @property
+    def open_risk_total(self) -> Decimal:
+        return sum(self.state.open_risk_by_symbol.values(), _ZERO)
+
+    def active_trade_risk_budget(self, aggressive_profit_roll: bool = False) -> Decimal:
+        """Return allowed worst-case TWD loss for the next new position."""
+        if self.state.halted:
+            return _ZERO
+
+        daily_loss_limit = self.state.starting_equity * self.state.daily_max_loss_pct
+        open_risk = self.open_risk_total
+        remaining_daily_allowance = max(
+            _ZERO,
+            daily_loss_limit + self.state.realized_pnl - open_risk,
+        )
+        base_budget = self.state.starting_equity * self.state.base_risk_pct
+
+        if aggressive_profit_roll and self.state.realized_pnl > _ZERO:
+            house_money = max(
+                _ZERO,
+                (self.state.realized_pnl * self.profit_roll_fraction) - open_risk,
+            )
+            raw_budget = min(base_budget, house_money)
+        else:
+            raw_budget = base_budget
+
+        return min(raw_budget, remaining_daily_allowance)
+
+    def evaluate_entry(
+        self,
+        symbol: str,
+        side: TradeSide,
+        entry_price: Decimal,
+        stop_price: Decimal,
+        *,
+        board_lot: int = BOARD_LOT_SHARES,
+        allow_odd_lot: bool = False,
+        fee_discount: Decimal = DEFAULT_FEE_DISCOUNT,
+        aggressive_profit_roll: bool = False,
+    ) -> SizingDecision:
+        """Size the largest valid share count whose stop-out loss (incl. fees/tax) fits budget."""
+        normalize_tw_symbol(symbol)
+        if not isinstance(board_lot, int) or isinstance(board_lot, bool) or board_lot <= 0:
+            raise ValueError(f"board_lot must be a positive integer, got {board_lot!r}")
+        _require_fee_discount(fee_discount)
+
+        profit_rolling_active = aggressive_profit_roll and self.state.realized_pnl > _ZERO
+
+        if self.state.halted:
+            return SizingDecision(
+                approved=False,
+                shares=0,
+                lots=0,
+                risk_budget=_ZERO,
+                estimated_max_loss=_ZERO,
+                cost_adjusted_be=None,
+                profit_rolling_active=profit_rolling_active,
+                reject_reason=self.state.halt_reason or "DAILY_LOSS_HALT",
+            )
+
+        if not _is_valid_positive_price(entry_price) or not _is_valid_positive_price(stop_price):
+            return SizingDecision(
+                approved=False,
+                shares=0,
+                lots=0,
+                risk_budget=_ZERO,
+                estimated_max_loss=_ZERO,
+                cost_adjusted_be=None,
+                profit_rolling_active=profit_rolling_active,
+                reject_reason="NON_POSITIVE_PRICE",
+            )
+
+        if (side is TradeSide.LONG and stop_price >= entry_price) or (
+            side is TradeSide.SHORT and stop_price <= entry_price
+        ):
+            return SizingDecision(
+                approved=False,
+                shares=0,
+                lots=0,
+                risk_budget=_ZERO,
+                estimated_max_loss=_ZERO,
+                cost_adjusted_be=None,
+                profit_rolling_active=profit_rolling_active,
+                reject_reason="INVALID_STOP_SIDE",
+            )
+
+        risk_budget = self.active_trade_risk_budget(aggressive_profit_roll=aggressive_profit_roll)
+        if risk_budget <= _ZERO:
+            reason = (
+                "PROFIT_ROLL_EXHAUSTED"
+                if profit_rolling_active
+                else "DAILY_LOSS_LIMIT_EXHAUSTED"
+            )
+            return SizingDecision(
+                approved=False,
+                shares=0,
+                lots=0,
+                risk_budget=_ZERO,
+                estimated_max_loss=_ZERO,
+                cost_adjusted_be=None,
+                profit_rolling_active=profit_rolling_active,
+                reject_reason=reason,
+            )
+
+        unit = 1 if allow_odd_lot else board_lot
+        per_share_price_risk = abs(entry_price - stop_price)
+        max_units = int(risk_budget // (per_share_price_risk * Decimal(unit)))
+        if max_units <= 0:
+            return SizingDecision(
+                approved=False,
+                shares=0,
+                lots=0,
+                risk_budget=risk_budget,
+                estimated_max_loss=_ZERO,
+                cost_adjusted_be=None,
+                profit_rolling_active=profit_rolling_active,
+                reject_reason="INSUFFICIENT_RISK_BUDGET_FOR_MIN_UNIT",
+            )
+
+        lo = 0
+        hi = max_units
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            mid_loss = -calculate_trade_pnl(
+                side, entry_price, stop_price, mid * unit, fee_discount
+            )[2]
+            if mid_loss <= risk_budget:
+                lo = mid
+            else:
+                hi = mid - 1
+
+        if lo == 0:
+            return SizingDecision(
+                approved=False,
+                shares=0,
+                lots=0,
+                risk_budget=risk_budget,
+                estimated_max_loss=_ZERO,
+                cost_adjusted_be=None,
+                profit_rolling_active=profit_rolling_active,
+                reject_reason="INSUFFICIENT_RISK_BUDGET_FOR_MIN_UNIT",
+            )
+
+        shares = lo * unit
+        estimated_max_loss = -calculate_trade_pnl(
+            side, entry_price, stop_price, shares, fee_discount
+        )[2]
+        try:
+            be_price = compute_cost_adjusted_be(side, entry_price, shares, fee_discount)
+        except ValueError:
+            return SizingDecision(
+                approved=False,
+                shares=0,
+                lots=0,
+                risk_budget=risk_budget,
+                estimated_max_loss=_ZERO,
+                cost_adjusted_be=None,
+                profit_rolling_active=profit_rolling_active,
+                reject_reason="COST_ADJUSTED_BE_UNREACHABLE",
+            )
+
+        return SizingDecision(
+            approved=True,
+            shares=shares,
+            lots=shares // board_lot,
+            risk_budget=risk_budget,
+            estimated_max_loss=estimated_max_loss,
+            cost_adjusted_be=be_price,
+            profit_rolling_active=profit_rolling_active,
+        )
+
+    def register_open_risk(self, symbol: str, max_loss: Decimal) -> None:
+        """Reserve worst-case stop-out risk for an open symbol position."""
+        norm = normalize_tw_symbol(symbol)
+        _require_non_negative_decimal("max_loss", max_loss)
+        if self.state.halted and max_loss > _ZERO:
+            raise ValueError("DAILY_LOSS_HALT active; cannot register new open risk")
+        if max_loss == _ZERO:
+            self.state.open_risk_by_symbol.pop(norm, None)
+        else:
+            self.state.open_risk_by_symbol[norm] = max_loss
+
+    def record_closed_trade(self, symbol: str, net_pnl: Decimal) -> DailySessionRiskState:
+        """Apply realized net PnL, clear open risk, and enforce monotone ``DAILY_LOSS_HALT``."""
+        norm = normalize_tw_symbol(symbol)
+        _require_finite_decimal("net_pnl", net_pnl)
+
+        self.state.realized_pnl += net_pnl
+        self.state.open_risk_by_symbol.pop(norm, None)
+        self.state.trades_closed += 1
+
+        daily_loss_limit = self.state.starting_equity * self.state.daily_max_loss_pct
+        if self.state.realized_pnl <= -daily_loss_limit:
+            self.state.halted = True
+            self.state.halt_reason = "DAILY_LOSS_HALT"
+
+        return self.state

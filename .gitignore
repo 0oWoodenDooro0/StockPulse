@@ -9,22 +9,12 @@ dist/
 build/
 *.egg-info/
 
-# Local secrets & private personal data
+# Local secrets & runtime state
 .env
-config/portfolio.yaml
-config/watchlist.yaml
-config/risk.yaml
-
-# Runtime caches, local DBs & downloaded model artifacts
 .data/
-artifacts/
 *.db
 *.db-shm
 *.db-wal
-*.parquet
-*.onnx
-*.cbm
-*.pkl
 
 # IDE
 .idea/

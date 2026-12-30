@@ -1,0 +1,252 @@
+from __future__ import annotations
+
+from datetime import date, datetime
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
+from pydantic import ValidationError
+
+from stockpulse.config import AppSettings, normalize_tw_symbol
+from stockpulse.market import (
+    TAIPEI_TZ,
+    AggressorSide,
+    CandleBar,
+    OrderflowMode,
+    SessionPhase,
+    TickerMeta,
+    TradePrint,
+    TradeSide,
+    TWSessionCalendar,
+    daily_price_limits,
+    is_valid_tick,
+    round_to_tick,
+    step_ticks,
+    tick_size_for,
+)
+
+
+class TestAppSettings:
+    def test_no_yaml_config_files_exist(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        yaml_files = [
+            p
+            for p in repo_root.rglob("*.y*ml")
+            if ".github" not in p.parts and ".venv" not in p.parts
+        ]
+        assert yaml_files == []
+
+    def test_defaults_and_symbol_normalization(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("STOCKPULSE_SYMBOLS", " 2330, 2317 , 2330, 00631l ")
+        monkeypatch.setenv("STOCKPULSE_ACCOUNT_EQUITY", "2500000")
+        cfg = AppSettings(_env_file=None)
+        assert cfg.symbol_list == ["2330", "2317", "00631L"]
+        assert cfg.account_equity == Decimal("2500000")
+        assert cfg.fugle_ws_max_symbols == 5
+        assert cfg.fugle_rest_rpm == 50
+
+    @pytest.mark.parametrize("bad", ["", "   ", "2330!", "23 30"])
+    def test_normalize_tw_symbol_rejects_invalid(self, bad: str) -> None:
+        with pytest.raises(ValueError):
+            normalize_tw_symbol(bad)
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("account_equity", Decimal("0")),
+            ("account_equity", Decimal("-100")),
+            ("broker_fee_discount", Decimal("0")),
+            ("broker_fee_discount", Decimal("1.1")),
+            ("fugle_rest_rpm", 0),
+            ("fugle_rest_rpm", 61),
+            ("fugle_ws_max_symbols", 0),
+            ("fugle_ws_max_symbols", 6),
+        ],
+    )
+    def test_settings_rejects_out_of_bounds(self, field: str, value: object) -> None:
+        with pytest.raises(ValidationError):
+            AppSettings(_env_file=None, **{field: value})
+
+
+class TestTaiwanTicks:
+    @pytest.mark.parametrize(
+        ("price", "expected_tick"),
+        [
+            (Decimal("5.50"), Decimal("0.01")),
+            (Decimal("9.99"), Decimal("0.01")),
+            (Decimal("10.00"), Decimal("0.05")),
+            (Decimal("49.95"), Decimal("0.05")),
+            (Decimal("50.00"), Decimal("0.1")),
+            (Decimal("99.90"), Decimal("0.1")),
+            (Decimal("100.0"), Decimal("0.5")),
+            (Decimal("499.5"), Decimal("0.5")),
+            (Decimal("500.0"), Decimal("1.0")),
+            (Decimal("999.0"), Decimal("1.0")),
+            (Decimal("1000.0"), Decimal("5.0")),
+            (Decimal("1525.0"), Decimal("5.0")),
+        ],
+    )
+    def test_tick_size_bands(self, price: Decimal, expected_tick: Decimal) -> None:
+        assert tick_size_for(price) == expected_tick
+
+    @pytest.mark.parametrize(
+        ("boundary", "down_expected", "up_expected"),
+        [
+            (Decimal("10.00"), Decimal("9.99"), Decimal("10.05")),
+            (Decimal("50.00"), Decimal("49.95"), Decimal("50.1")),
+            (Decimal("100.0"), Decimal("99.9"), Decimal("100.5")),
+            (Decimal("500.0"), Decimal("499.5"), Decimal("501")),
+            (Decimal("1000.0"), Decimal("999"), Decimal("1005")),
+        ],
+    )
+    def test_step_ticks_across_band_boundaries(
+        self, boundary: Decimal, down_expected: Decimal, up_expected: Decimal
+    ) -> None:
+        assert step_ticks(boundary, -1) == down_expected
+        assert step_ticks(boundary, 1) == up_expected
+        assert step_ticks(down_expected, 1) == boundary
+        assert step_ticks(up_expected, -1) == boundary
+
+    def test_round_to_tick_directions(self) -> None:
+        assert round_to_tick(Decimal("50.03"), "up") == Decimal("50.1")
+        assert round_to_tick(Decimal("50.03"), "down") == Decimal("50.0")
+        assert round_to_tick(Decimal("100.26"), "nearest") == Decimal("100.5")
+        assert round_to_tick(Decimal("100.24"), "nearest") == Decimal("100.0")
+        assert round_to_tick(Decimal("1000.01"), "up") == Decimal("1005")
+        assert round_to_tick(Decimal("999.01"), "up") == Decimal("1000")
+
+    def test_daily_price_limits_inward_rounding(self) -> None:
+        # 1000 * 1.10 = 1100, 1000 * 0.90 = 900
+        assert daily_price_limits(Decimal("1000")) == (Decimal("1100"), Decimal("900"))
+        # 52.3 * 1.10 = 57.53 -> down to 57.5; 52.3 * 0.90 = 47.07 -> up to 47.10
+        assert daily_price_limits(Decimal("52.3")) == (Decimal("57.5"), Decimal("47.10"))
+        # 105 * 1.10 = 115.5; 105 * 0.90 = 94.5
+        assert daily_price_limits(Decimal("105")) == (Decimal("115.5"), Decimal("94.5"))
+
+    @pytest.mark.parametrize("bad", [Decimal("0"), Decimal("-5"), Decimal("NaN"), Decimal("Inf")])
+    def test_rejects_non_positive_or_non_finite_prices(self, bad: Decimal) -> None:
+        with pytest.raises(ValueError):
+            tick_size_for(bad)
+        with pytest.raises(ValueError):
+            round_to_tick(bad, "nearest")
+        with pytest.raises(ValueError):
+            step_ticks(bad, 1)
+
+    @given(
+        raw_price=st.decimals(
+            min_value=Decimal("1.00"),
+            max_value=Decimal("3000.00"),
+            places=2,
+            allow_nan=False,
+            allow_infinity=False,
+        ),
+        steps=st.integers(min_value=-15, max_value=15),
+    )
+    @settings(max_examples=200)
+    def test_property_step_ticks_invertibility_and_validity(
+        self, raw_price: Decimal, steps: int
+    ) -> None:
+        valid = round_to_tick(raw_price, "nearest")
+        assert is_valid_tick(valid)
+        if valid <= Decimal("0.50") and steps < 0:
+            return
+        moved = step_ticks(valid, steps)
+        assert is_valid_tick(moved)
+        assert step_ticks(moved, -steps) == valid
+
+
+class TestTWSessionCalendar:
+    def test_session_phases_on_trading_day(self) -> None:
+        cal = TWSessionCalendar()
+        trading_day = date(2025, 1, 6)  # Monday, regular TWSE trading day
+        assert cal.is_trading_day(trading_day)
+        assert cal.previous_trading_day(trading_day) == date(2025, 1, 3)
+
+        assert (
+            cal.session_phase(datetime(2025, 1, 6, 8, 59, 59, tzinfo=TAIPEI_TZ))
+            is SessionPhase.PRE_MARKET
+        )
+        assert (
+            cal.session_phase(datetime(2025, 1, 6, 9, 0, 0, tzinfo=TAIPEI_TZ))
+            is SessionPhase.REGULAR
+        )
+        assert (
+            cal.session_phase(datetime(2025, 1, 6, 13, 14, 59, tzinfo=TAIPEI_TZ))
+            is SessionPhase.REGULAR
+        )
+        assert (
+            cal.session_phase(datetime(2025, 1, 6, 13, 15, 0, tzinfo=TAIPEI_TZ))
+            is SessionPhase.EOD_FLATTEN_WINDOW
+        )
+        assert (
+            cal.session_phase(datetime(2025, 1, 6, 13, 25, 0, tzinfo=TAIPEI_TZ))
+            is SessionPhase.CLOSING_AUCTION
+        )
+        assert (
+            cal.session_phase(datetime(2025, 1, 6, 13, 30, 0, tzinfo=TAIPEI_TZ))
+            is SessionPhase.CLOSED
+        )
+
+    def test_weekend_is_closed(self) -> None:
+        cal = TWSessionCalendar()
+        assert not cal.is_trading_day(date(2025, 1, 5))
+        assert (
+            cal.session_phase(datetime(2025, 1, 5, 10, 0, 0, tzinfo=TAIPEI_TZ))
+            is SessionPhase.CLOSED
+        )
+
+
+class TestDomainModels:
+    def test_candle_bar_and_trade_print_validation(self) -> None:
+        ts = datetime(2025, 1, 6, 9, 5, 0, tzinfo=TAIPEI_TZ)
+        bar = CandleBar(
+            symbol="2330",
+            timestamp=ts,
+            timeframe_minutes=5,
+            open=Decimal("1000"),
+            high=Decimal("1010"),
+            low=Decimal("995"),
+            close=Decimal("1005"),
+            volume=120,
+        )
+        assert bar.symbol == "2330"
+
+        with pytest.raises(ValidationError):
+            CandleBar(
+                symbol="2330",
+                timestamp=ts,
+                timeframe_minutes=5,
+                open=Decimal("1000"),
+                high=Decimal("990"),
+                low=Decimal("995"),
+                close=Decimal("1005"),
+                volume=10,
+            )
+
+        tp = TradePrint(
+            symbol="2330",
+            timestamp=ts,
+            price=Decimal("1005"),
+            size=5,
+            volume=125,
+            bid=Decimal("1000"),
+            ask=Decimal("1005"),
+        )
+        assert tp.size == 5
+        assert TradeSide.LONG.value == "LONG"
+        assert AggressorSide.BUY.value == "BUY"
+        assert OrderflowMode.TICK_AGGRESSOR.value == "TICK_AGGRESSOR"
+
+        meta = TickerMeta(
+            symbol="2330",
+            name="台積電",
+            reference_price=Decimal("1000"),
+            limit_up_price=Decimal("1100"),
+            limit_down_price=Decimal("900"),
+            board_lot=1000,
+            can_day_trade=True,
+            can_buy_day_trade=True,
+        )
+        assert meta.can_day_trade is True

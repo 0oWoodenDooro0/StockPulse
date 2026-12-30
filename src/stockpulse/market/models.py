@@ -1,98 +1,126 @@
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import datetime
 from decimal import Decimal
+from enum import StrEnum
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from stockpulse.config import Market, normalize_symbol
+from stockpulse.config import normalize_tw_symbol
 
-DAILY_BAR_COLUMNS = ["date", "open", "high", "low", "close", "volume"]
-CHIPS_COLUMNS = ["date", "foreign_net", "trust_net", "dealer_net"]
-MARGIN_COLUMNS = [
-    "date",
-    "margin_balance",
-    "margin_balance_change",
-    "short_balance",
-    "short_balance_change",
-]
-
-US_SECTOR_ETF_MAP: dict[str, str] = {
-    # Technology (XLK)
-    "AAPL": "XLK",
-    "MSFT": "XLK",
-    "NVDA": "XLK",
-    "AVGO": "XLK",
-    "CRM": "XLK",
-    "AMD": "XLK",
-    "ORCL": "XLK",
-    "ADBE": "XLK",
-    "CSCO": "XLK",
-    "INTC": "XLK",
-    "QCOM": "XLK",
-    "TXN": "XLK",
-    "AMAT": "XLK",
-    "PLTR": "XLK",
-    "QQQ": "XLK",
-    # Communication Services (XLC)
-    "GOOGL": "XLC",
-    "GOOG": "XLC",
-    "META": "XLC",
-    "NFLX": "XLC",
-    # Consumer Discretionary (XLY)
-    "AMZN": "XLY",
-    "TSLA": "XLY",
-    "HD": "XLY",
-    # Financials (XLF)
-    "BRK-B": "XLF",
-    "JPM": "XLF",
-    "V": "XLF",
-    "MA": "XLF",
-    # Health Care (XLV)
-    "LLY": "XLV",
-    "UNH": "XLV",
-    "JNJ": "XLV",
-    "ABBV": "XLV",
-    "MRK": "XLV",
-    # Consumer Staples (XLP)
-    "COST": "XLP",
-    "PG": "XLP",
-    "PEP": "XLP",
-    "KO": "XLP",
-    # Energy (XLE)
-    "XOM": "XLE",
-    "CVX": "XLE",
-    # Broad S&P 500 ETFs (SPY)
-    "VOO": "SPY",
-    "SPY": "SPY",
-    "IVV": "SPY",
-}
+SESSION_MARKER_SERIAL = 99999999
 
 
-def resolve_us_sector_etf(symbol: str) -> str | None:
-    """Return the mapped SPDR sector ETF ticker for a US symbol, or ``None`` if unmapped."""
-    return US_SECTOR_ETF_MAP.get(normalize_symbol(symbol))
+class TradeSide(StrEnum):
+    LONG = "LONG"
+    SHORT = "SHORT"
 
 
-class MarketSessionInfo(BaseModel):
-    market: Market
-    session_date: date
-    is_trading_day: bool
-    market_open_local: datetime | None = None
-    post_open_run_local: datetime | None = None
-    post_open_run_taipei: datetime | None = None
+class AggressorSide(StrEnum):
+    BUY = "BUY"
+    SELL = "SELL"
+    NEUTRAL = "NEUTRAL"
 
 
-class IntradaySnapshot(BaseModel):
-    market: Market
+class OrderflowMode(StrEnum):
+    TICK_AGGRESSOR = "TICK_AGGRESSOR"
+    BAR_PROXY = "BAR_PROXY"
+
+
+def _check_positive_decimal(v: Decimal) -> Decimal:
+    if not v.is_finite() or v <= Decimal("0"):
+        raise ValueError(f"Price must be finite and positive, got {v!r}")
+    return v
+
+
+class TickerMeta(BaseModel):
+    """Static session metadata returned by Fugle ``/intraday/ticker/{symbol}``."""
+
+    model_config = ConfigDict(frozen=True)
+
     symbol: str
-    as_of: datetime
-    prev_close: Decimal
-    open_price: Decimal
-    price_1h: Decimal
-    high_1h: Decimal
-    low_1h: Decimal
-    volume_1h: int
-    gap_from_prev_close_pct: Decimal
-    change_from_open_pct: Decimal
-    source: str
+    name: str = ""
+    reference_price: Decimal
+    limit_up_price: Decimal
+    limit_down_price: Decimal
+    board_lot: int = Field(default=1000, ge=1)
+    can_day_trade: bool = False
+    can_buy_day_trade: bool = False
+
+    @field_validator("symbol")
+    @classmethod
+    def _norm_symbol(cls, v: str) -> str:
+        return normalize_tw_symbol(v)
+
+    @field_validator("reference_price", "limit_up_price", "limit_down_price")
+    @classmethod
+    def _valid_prices(cls, v: Decimal) -> Decimal:
+        return _check_positive_decimal(v)
+
+
+class TradePrint(BaseModel):
+    """Single non-trial Taiwan equity trade print (volume denominated in lots / 張)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    symbol: str
+    timestamp: datetime
+    price: Decimal
+    size: int = Field(gt=0)
+    volume: int = Field(ge=0)
+    bid: Decimal | None = None
+    ask: Decimal | None = None
+    serial: int | None = None
+    is_trial: bool = False
+
+    @field_validator("symbol")
+    @classmethod
+    def _norm_symbol(cls, v: str) -> str:
+        return normalize_tw_symbol(v)
+
+    @field_validator("price")
+    @classmethod
+    def _valid_price(cls, v: Decimal) -> Decimal:
+        return _check_positive_decimal(v)
+
+    @field_validator("bid", "ask")
+    @classmethod
+    def _valid_optional_quote(cls, v: Decimal | None) -> Decimal | None:
+        if v is None:
+            return None
+        return _check_positive_decimal(v)
+
+
+class CandleBar(BaseModel):
+    """Completed intraday OHLCV candle bar (volume denominated in lots / 張)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    symbol: str
+    timestamp: datetime
+    timeframe_minutes: int = Field(ge=1)
+    open: Decimal
+    high: Decimal
+    low: Decimal
+    close: Decimal
+    volume: int = Field(ge=0)
+
+    @field_validator("symbol")
+    @classmethod
+    def _norm_symbol(cls, v: str) -> str:
+        return normalize_tw_symbol(v)
+
+    @field_validator("open", "high", "low", "close")
+    @classmethod
+    def _valid_ohlc(cls, v: Decimal) -> Decimal:
+        return _check_positive_decimal(v)
+
+    @model_validator(mode="after")
+    def _check_high_low_bounds(self) -> CandleBar:
+        if self.high < self.low:
+            raise ValueError(f"Candle high ({self.high}) cannot be below low ({self.low})")
+        if self.high < max(self.open, self.close):
+            raise ValueError("Candle high must be >= max(open, close)")
+        if self.low > min(self.open, self.close):
+            raise ValueError("Candle low must be <= min(open, close)")
+        return self

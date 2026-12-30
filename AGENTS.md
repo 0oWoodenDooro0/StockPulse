@@ -2,22 +2,22 @@
 
 ## Overview
 
-`StockPulse` is a standalone Python 3.12 application for TW (`XTAI`) and US (`XNYS`) short-swing (1–5 trading days) stock prediction and post-open (+1h) advisory scheduling using self-trained ensemble models (LightGBM/CatBoost + PyTorch sequence model exported to ONNX via `google-colab-cli`) and a two-stage Gemini API pipeline.
+`StockPulse` is a standalone Python 3.12 application for Taiwan equity (`XTAI`) short-term intraday analysis, real-time orderflow monitoring, risk management, and zero-lookahead backtesting built on **Auction Market Theory** (Volume Profile + real-time Orderflow via Fugle MarketData Free API) and **Leading Information** (volume distribution, aggressor-side CVD, statistically derived outlier big trades, and structural candle confirmation).
 
-Read [`GLOSSARY.md`](GLOSSARY.md) and [`docs/design/architecture.md`](docs/design/architecture.md) before modifying domain terminology or module seams.
+Read [`GLOSSARY.md`](GLOSSARY.md) and [`docs/adr/`](docs/adr/) before modifying domain terminology, microstructure rules, or module seams.
 
 ## Non-Negotiable Invariants
 
-1. **Exact Decimal Arithmetic**: Portfolio shares, moving weighted average cost, fees, realized/unrealized PnL, and risk thresholds MUST use `decimal.Decimal` — never IEEE-754 `float` for ledger/risk calculations.
-2. **Long-Only Portfolio Guard**: Overselling (`sell_shares > holding.shares`) or non-positive quantities/prices MUST raise `ValueError` and leave state unchanged; full exit removes the holding from `PortfolioConfig.holdings` (resetting cost basis to `0`).
-3. **Zero Look-Ahead Bias (Anti-Leakage)**: All scalers and cross-sectional statistics must fit strictly inside each Walk-forward training fold. Daily training features use `t-1` EOD + `t` open only; 1h post-open intraday features (with `IntradaySnapshot.volume_1h` strictly in shares / `股`) are separated to prevent train-serve skew.
-4. **Deterministic Risk Before LLM**: Hard risk flags (`STOP_LOSS_BREACHED`, `TRAILING_STOP_HIT`, `OVERWEIGHT`) are computed deterministically in `stockpulse.risk` and enforced via post-validation on Gemini Structured Outputs (`STOP_LOSS_BREACHED` and `OVERWEIGHT` both set `forbid_add = True` and forbid `ADD`).
-5. **No Secrets Committed**: Personal `config/portfolio.yaml`, `config/watchlist.yaml`, `config/risk.yaml`, and `.env` are gitignored.
+1. **Exact Decimal Arithmetic**: All prices, Taiwan Tick Size rounding, position sizing (Board Lots / shares), commission, `0.15%` day-trade tax, Cost-Adjusted Break-Even, realized/unrealized PnL, `0.25%` per-trade risk, and `2.0%` daily max loss limits MUST use `decimal.Decimal` — never IEEE-754 `float` for ledger, pricing, or risk calculations.
+2. **Objective Criteria Only (No Lagging Indicators, No Subjective Magic Thresholds)**: Never introduce lagging oscillators (`RSI`, `MACD`, `SMA`) or arbitrary stock-specific dollar/percentage constants into core signals. All thresholds MUST come from statistical distributions (`P99` + log-MAD modified Z-score, `Q1` trough, `70%` Value Area), structural inequalities (`body > combined_wicks`, absent ahead POC, `range > 2 × prior_VA_width`), or statutory TWSE/TPEx rules.
+3. **Zero Look-Ahead Bias (Anti-Leakage)**: Prior-session Volume Profile (`POC`, `VAH`, `VAL`) MUST use strictly completed prior-day bars; Impulse LVN, Outlier Big Trade statistics, and 1m/5m state transitions MUST only consume prints/bars up to the current timestamp. Filter out `isTrial=true` auction prints.
+4. **Deterministic Risk & No-Overnight Enforcement**: `DAILY_LOSS_HALT` (`>= 2.0%` daily loss) MUST deterministically block all new entries for the rest of the session; Profit Rolling MUST cap post-profit aggressive risk so worst-case daily PnL stays `>= 0`; stops MUST align to valid Taiwan Tick Sizes; mandatory `EOD_FLATTEN` triggers at `13:15 Asia/Taipei` with daily reset to `0` on the next trading day.
+5. **No YAML Configs & No Secrets Committed**: Configuration lives strictly in environment variables (`.env`, gitignored) and CLI flags, with runtime state in local SQLite (`data/journal.db`, gitignored). Never commit `.env` or API keys, and do not re-introduce `.yaml` config files.
 
 ## Commands
 
 - Install / sync dev environment: `uv sync`
-- Targeted tests: `uv run pytest tests/test_risk.py`
+- Targeted tests: `uv run pytest tests/test_risk_and_journal.py`
 - Full verification: `uv run ruff check src tests && uv run pytest`
 - CLI entrypoint: `uv run stockcli --help`
 
