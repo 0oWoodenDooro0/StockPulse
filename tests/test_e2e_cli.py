@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import logging
+import threading
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -134,6 +136,79 @@ def test_discord_notifier_dry_run_and_empty_url_skip_http() -> None:
 
     assert notifier.send_payload(payload, dry_run=False) is True
     assert called is True
+
+
+async def test_send_payload_async_offloads_blocking_transport_off_event_loop() -> None:
+    """A slow synchronous webhook POST must not block the event loop."""
+    handler_started = threading.Event()
+    release_handler = threading.Event()
+
+    def slow_handler(request: httpx.Request) -> httpx.Response:
+        handler_started.set()
+        release_handler.wait(timeout=5.0)
+        return httpx.Response(204)
+
+    notifier = DiscordNotifier(
+        "https://discord.com/api/webhooks/111/SECRET",
+        transport=httpx.MockTransport(slow_handler),
+    )
+    ticks = 0
+
+    async def ticker() -> None:
+        nonlocal ticks
+        while not release_handler.is_set():
+            await asyncio.sleep(0.01)
+            ticks += 1
+
+    send_task = asyncio.create_task(notifier.send_payload_async({"embeds": []}))
+    ticker_task = asyncio.create_task(ticker())
+    assert await asyncio.to_thread(handler_started.wait, 5.0) is True
+    await asyncio.sleep(0.05)
+    try:
+        assert ticks > 0, "event loop was blocked by the webhook POST"
+    finally:
+        release_handler.set()
+        assert await send_task is True
+        await ticker_task
+
+
+async def test_send_payload_async_respects_dry_run_and_empty_webhook() -> None:
+    called = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal called
+        called = True
+        return httpx.Response(204)
+
+    transport = httpx.MockTransport(handler)
+    notifier = DiscordNotifier(
+        "https://discord.com/api/webhooks/111/SECRET",
+        transport=transport,
+    )
+    payload = {"embeds": []}
+    assert await notifier.send_payload_async(payload, dry_run=True) is False
+    assert called is False
+
+    empty_notifier = DiscordNotifier("", transport=transport)
+    assert await empty_notifier.send_payload_async(payload, dry_run=False) is False
+    assert called is False
+
+    assert await notifier.send_payload_async(payload, dry_run=False) is True
+    assert called is True
+
+
+async def test_send_payload_async_delegates_to_subclass_send_payload_override() -> None:
+    recorded: list[tuple[dict, bool]] = []
+
+    class _SpyNotifier(DiscordNotifier):
+        def send_payload(self, payload: dict, *, dry_run: bool = False) -> bool:
+            recorded.append((payload, dry_run))
+            return True
+
+    spy = _SpyNotifier("https://discord.com/api/webhooks/111/SECRET")
+    assert await spy.send_payload_async({"embeds": []}, dry_run=False) is True
+    assert await spy.send_payload_async({"embeds": [1]}, dry_run=True) is True
+    assert recorded == [({"embeds": []}, False), ({"embeds": [1]}, True)]
 
 
 def test_discord_notifier_degraded_network_error_does_not_raise_or_leak_secret(

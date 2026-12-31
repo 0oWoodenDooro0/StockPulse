@@ -320,54 +320,57 @@ def run_scan(
     return rows
 
 
-def _process_live_events(
-    events: list[SignalEvent],
-    *,
-    meta_by_symbol: dict[str, TickerMeta],
-    engines: dict[str, SymbolAuctionEngine],
-    open_trades: dict[str, OpenIntradayTrade],
-    emitted_events: list[SignalEvent],
-    risk_engine: IntradayRiskEngine,
-    journal: IntradayJournal,
-    notifier: DiscordNotifier,
-    settings: AppSettings,
-    dry_run: bool,
-    aggressive_profit_roll: bool,
-    halted_notified: bool,
-) -> bool:
+@dataclass
+class _LiveSessionContext:
+    """Mutable state bundle shared by live event processing in ``run_watch`` and the supervisor."""
+
+    meta_by_symbol: dict[str, TickerMeta]
+    engines: dict[str, SymbolAuctionEngine]
+    open_trades: dict[str, OpenIntradayTrade]
+    emitted_events: list[SignalEvent]
+    risk_engine: IntradayRiskEngine
+    journal: IntradayJournal
+    notifier: DiscordNotifier
+    settings: AppSettings
+    dry_run: bool = False
+    aggressive_profit_roll: bool = False
+    halted_notified: bool = False
+
+
+async def _process_live_events(events: list[SignalEvent], ctx: _LiveSessionContext) -> None:
     for event in events:
-        emitted_events.append(event)
-        meta = meta_by_symbol[event.symbol]
-        engine = engines[event.symbol]
+        ctx.emitted_events.append(event)
+        meta = ctx.meta_by_symbol[event.symbol]
+        engine = ctx.engines[event.symbol]
         outcome = apply_intraday_position_event(
             event,
-            open_trade=open_trades.get(event.symbol),
+            open_trade=ctx.open_trades.get(event.symbol),
             engine=engine,
-            risk_engine=risk_engine,
+            risk_engine=ctx.risk_engine,
             board_lot=meta.board_lot,
-            settings=settings,
+            settings=ctx.settings,
             mode="LIVE",
-            aggressive_profit_roll=aggressive_profit_roll,
+            aggressive_profit_roll=ctx.aggressive_profit_roll,
         )
         sizing = outcome.sizing
         if outcome.open_trade is not None:
-            open_trades[event.symbol] = outcome.open_trade
+            ctx.open_trades[event.symbol] = outcome.open_trade
         else:
-            open_trades.pop(event.symbol, None)
+            ctx.open_trades.pop(event.symbol, None)
 
         if outcome.opened:
-            journal.upsert_daily_session(risk_engine.state)
+            ctx.journal.upsert_daily_session(ctx.risk_engine.state)
         elif outcome.closed_trade is not None:
-            journal.record_trade(outcome.closed_trade)
-            journal.upsert_daily_session(risk_engine.state)
-            if risk_engine.state.halted and not halted_notified:
-                halted_notified = True
-                notifier.send_payload(
-                    notifier.format_halt_embed(risk_engine.state),
-                    dry_run=dry_run,
+            ctx.journal.record_trade(outcome.closed_trade)
+            ctx.journal.upsert_daily_session(ctx.risk_engine.state)
+            if ctx.risk_engine.state.halted and not ctx.halted_notified:
+                ctx.halted_notified = True
+                await ctx.notifier.send_payload_async(
+                    ctx.notifier.format_halt_embed(ctx.risk_engine.state),
+                    dry_run=ctx.dry_run,
                 )
 
-        journal.record_signal_event(
+        ctx.journal.record_signal_event(
             timestamp=event.timestamp,
             symbol=event.symbol,
             event_type=event.event_type.value,
@@ -384,33 +387,24 @@ def _process_live_events(
                 "reject_reason": sizing.reject_reason if sizing is not None else None,
             },
         )
-        notifier.send_payload(
-            notifier.format_signal_embed(event, sizing=sizing, risk_state=risk_engine.state),
-            dry_run=dry_run,
+        await ctx.notifier.send_payload_async(
+            ctx.notifier.format_signal_embed(
+                event, sizing=sizing, risk_state=ctx.risk_engine.state
+            ),
+            dry_run=ctx.dry_run,
         )
-    return halted_notified
 
 
-def _process_live_trade_step(
+async def _process_live_trade_step(
     trade: TradePrint,
     *,
     aggregator: LocalBarAggregator,
-    meta_by_symbol: dict[str, TickerMeta],
-    engines: dict[str, SymbolAuctionEngine],
-    open_trades: dict[str, OpenIntradayTrade],
-    emitted_events: list[SignalEvent],
-    risk_engine: IntradayRiskEngine,
-    journal: IntradayJournal,
-    notifier: DiscordNotifier,
-    settings: AppSettings,
-    dry_run: bool,
-    aggressive_profit_roll: bool,
-    halted_notified: bool,
-) -> bool:
+    ctx: _LiveSessionContext,
+) -> None:
     """Ingest one live trade print into aggregator + engine and dispatch resulting events."""
-    engine = engines.get(trade.symbol)
+    engine = ctx.engines.get(trade.symbol)
     if engine is None:
-        return halted_notified
+        return
 
     completed_bars = sorted(
         aggregator.ingest(trade),
@@ -424,38 +418,11 @@ def _process_live_trade_step(
             engine.on_1m_bar(bar) if bar.timeframe_minutes == 1 else engine.on_5m_bar(bar)
         )
         if bar_events:
-            halted_notified = _process_live_events(
-                bar_events,
-                meta_by_symbol=meta_by_symbol,
-                engines=engines,
-                open_trades=open_trades,
-                emitted_events=emitted_events,
-                risk_engine=risk_engine,
-                journal=journal,
-                notifier=notifier,
-                settings=settings,
-                dry_run=dry_run,
-                aggressive_profit_roll=aggressive_profit_roll,
-                halted_notified=halted_notified,
-            )
+            await _process_live_events(bar_events, ctx)
 
     trade_events = engine.on_trade(trade)
     if trade_events:
-        halted_notified = _process_live_events(
-            trade_events,
-            meta_by_symbol=meta_by_symbol,
-            engines=engines,
-            open_trades=open_trades,
-            emitted_events=emitted_events,
-            risk_engine=risk_engine,
-            journal=journal,
-            notifier=notifier,
-            settings=settings,
-            dry_run=dry_run,
-            aggressive_profit_roll=aggressive_profit_roll,
-            halted_notified=halted_notified,
-        )
-    return halted_notified
+        await _process_live_events(trade_events, ctx)
 
 
 async def run_watch(
@@ -500,7 +467,19 @@ async def run_watch(
     open_trades: dict[str, OpenIntradayTrade] = {}
     last_prices = dict(bootstrapped.last_prices)
     emitted_events: list[SignalEvent] = []
-    halted_notified = risk_engine.state.halted
+    ctx = _LiveSessionContext(
+        meta_by_symbol=meta_by_symbol,
+        engines=engines,
+        open_trades=open_trades,
+        emitted_events=emitted_events,
+        risk_engine=risk_engine,
+        journal=journal,
+        notifier=notifier,
+        settings=settings,
+        dry_run=dry_run,
+        aggressive_profit_roll=aggressive_profit_roll,
+        halted_notified=risk_engine.state.halted,
+    )
 
     async for trade in stream_client.stream_trades(validated):
         trade_day = trade.timestamp.astimezone(TAIPEI_TZ).date()
@@ -523,20 +502,7 @@ async def run_watch(
                     if ev is not None:
                         flatten_events.append(ev)
                 if flatten_events:
-                    halted_notified = _process_live_events(
-                        flatten_events,
-                        meta_by_symbol=meta_by_symbol,
-                        engines=engines,
-                        open_trades=open_trades,
-                        emitted_events=emitted_events,
-                        risk_engine=risk_engine,
-                        journal=journal,
-                        notifier=notifier,
-                        settings=settings,
-                        dry_run=dry_run,
-                        aggressive_profit_roll=aggressive_profit_roll,
-                        halted_notified=halted_notified,
-                    )
+                    await _process_live_events(flatten_events, ctx)
 
                     if max_events is not None and len(emitted_events) >= max_events:
                         break
@@ -544,7 +510,6 @@ async def run_watch(
             next_equity = risk_engine.state.starting_equity + risk_engine.state.realized_pnl
             risk_engine.reset_for_day(trade_day, next_equity)
             journal.upsert_daily_session(risk_engine.state)
-            halted_notified = False
 
             rolled = bootstrap_watch_session(
                 validated,
@@ -558,6 +523,19 @@ async def run_watch(
             last_prices = dict(rolled.last_prices)
             aggregator = LocalBarAggregator((1, 5))
             open_trades = {}
+            ctx = _LiveSessionContext(
+                meta_by_symbol=meta_by_symbol,
+                engines=engines,
+                open_trades=open_trades,
+                emitted_events=emitted_events,
+                risk_engine=risk_engine,
+                journal=journal,
+                notifier=notifier,
+                settings=settings,
+                dry_run=dry_run,
+                aggressive_profit_roll=aggressive_profit_roll,
+                halted_notified=False,
+            )
             if not engines:
                 logger.warning(
                     "status=DEGRADED watch_rollover trade_date=%s cause=no_symbols_bootstrapped",
@@ -569,21 +547,7 @@ async def run_watch(
             continue
         last_prices[trade.symbol] = trade.price
 
-        halted_notified = _process_live_trade_step(
-            trade,
-            aggregator=aggregator,
-            meta_by_symbol=meta_by_symbol,
-            engines=engines,
-            open_trades=open_trades,
-            emitted_events=emitted_events,
-            risk_engine=risk_engine,
-            journal=journal,
-            notifier=notifier,
-            settings=settings,
-            dry_run=dry_run,
-            aggressive_profit_roll=aggressive_profit_roll,
-            halted_notified=halted_notified,
-        )
+        await _process_live_trade_step(trade, aggregator=aggregator, ctx=ctx)
 
         if max_events is not None and len(emitted_events) >= max_events:
             break

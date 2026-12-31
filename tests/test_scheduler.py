@@ -6,7 +6,7 @@ from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from hypothesis import given
@@ -14,14 +14,20 @@ from hypothesis import settings as h_settings
 from hypothesis import strategies as st
 
 from stockpulse.config import AppSettings
-from stockpulse.engine.state_machine import EngineState, SignalEventType
+from stockpulse.engine.state_machine import (
+    EngineState,
+    SignalEvent,
+    SignalEventType,
+    SymbolAuctionEngine,
+)
 from stockpulse.journal import IntradayJournal
 from stockpulse.journal.store import JournalTradeRecord
 from stockpulse.market.calendar import TAIPEI_TZ, TWSessionCalendar
+from stockpulse.market.fugle import LocalBarAggregator
 from stockpulse.market.models import CandleBar, OrderflowMode, TickerMeta, TradePrint, TradeSide
 from stockpulse.notify import DiscordNotifier
-from stockpulse.risk.engine import DailySessionRiskState
-from stockpulse.runner import SymbolScanRow
+from stockpulse.risk.engine import DailySessionRiskState, IntradayRiskEngine
+from stockpulse.runner import SymbolScanRow, _LiveSessionContext
 
 
 def test_discord_lifecycle_embeds_session_start_eod_summary_and_system_alert() -> None:
@@ -1066,3 +1072,195 @@ async def test_run_serve_auto_select_uses_restarted_journal_equity(
 
 
 
+
+class _FakeJournal:
+    def __init__(self) -> None:
+        self.session_upserts = 0
+        self.trades_recorded = 0
+        self.signal_events = 0
+
+    def upsert_daily_session(self, state) -> None:
+        self.session_upserts += 1
+
+    def record_trade(self, trade) -> None:
+        self.trades_recorded += 1
+
+    def record_signal_event(self, **kwargs) -> None:
+        self.signal_events += 1
+
+
+class _FakeRiskEngine:
+    def __init__(self, state) -> None:
+        self.state = state
+
+
+class _FakeEngine:
+    def __init__(self, trade_events: list) -> None:
+        self._trade_events = list(trade_events)
+        self.seen_bars: list = []
+
+    def on_trade(self, trade) -> list:
+        return list(self._trade_events)
+
+    def on_1m_bar(self, bar) -> list:
+        self.seen_bars.append(bar)
+        return []
+
+    def on_5m_bar(self, bar) -> list:
+        self.seen_bars.append(bar)
+        return []
+
+
+class _EmptyAggregator:
+    def ingest(self, trade) -> list:
+        return []
+
+
+def _sample_trade_event(symbol: str = "2330") -> SignalEvent:
+    return SignalEvent(
+        timestamp=datetime(2026, 1, 5, 9, 30, tzinfo=TAIPEI_TZ),
+        symbol=symbol,
+        event_type=SignalEventType.STOP_LOSS,
+        side=TradeSide.LONG,
+        price=Decimal("990"),
+        orderflow_mode=OrderflowMode.TICK_AGGRESSOR,
+        reason="test_stop",
+    )
+
+
+def _make_live_ctx(
+    tmp_path: Path,
+    *,
+    risk_state,
+    journal,
+    notifier,
+    engines: dict | None = None,
+) -> _LiveSessionContext:
+    meta = TickerMeta(
+        symbol="2330",
+        reference_price=Decimal("1000"),
+        limit_up_price=Decimal("1100"),
+        limit_down_price=Decimal("900"),
+    )
+    return _LiveSessionContext(
+        meta_by_symbol={"2330": meta},
+        engines=cast(
+            "dict[str, SymbolAuctionEngine]",
+            engines if engines is not None else {"2330": _FakeEngine([])},
+        ),
+        open_trades={},
+        emitted_events=[],
+        risk_engine=cast("IntradayRiskEngine", _FakeRiskEngine(risk_state)),
+        journal=journal,
+        notifier=notifier,
+        settings=AppSettings(account_equity=Decimal("1000000"), data_dir=tmp_path),
+    )
+
+
+async def test_process_live_events_dispatches_via_ctx_and_flags_halt(
+    monkeypatch, tmp_path
+) -> None:
+    from types import SimpleNamespace
+
+    from stockpulse import runner as runner_mod
+    from stockpulse.runner import _process_live_events
+
+    def fake_apply(event, **kwargs):
+        return SimpleNamespace(
+            opened=False,
+            open_trade=None,
+            closed_trade=SimpleNamespace(net_pnl=Decimal("-20500")),
+            sizing=None,
+        )
+
+    monkeypatch.setattr(runner_mod, "apply_intraday_position_event", fake_apply)
+
+    risk_state = DailySessionRiskState(
+        trade_date=date(2026, 1, 5),
+        starting_equity=Decimal("1000000"),
+        realized_pnl=Decimal("-20500"),
+        halted=True,
+        halt_reason="DAILY_LOSS_HALT",
+    )
+    journal = _FakeJournal()
+    notifier = _RecordingNotifier()
+    ctx = _make_live_ctx(tmp_path, risk_state=risk_state, journal=journal, notifier=notifier)
+
+    event = _sample_trade_event()
+    await _process_live_events([event], ctx)
+
+    assert ctx.emitted_events == [event]
+    assert ctx.halted_notified is True
+    assert journal.trades_recorded == 1
+    assert journal.session_upserts == 1
+    assert journal.signal_events == 1
+    assert len(notifier.sent) == 2  # halt embed + signal embed
+
+    # A second halted close must not re-notify the halt.
+    await _process_live_events([_sample_trade_event()], ctx)
+    assert len(ctx.emitted_events) == 2
+    assert ctx.halted_notified is True
+    assert len(notifier.sent) == 3  # only the signal embed
+
+
+async def test_process_live_trade_step_routes_events_through_ctx(
+    monkeypatch, tmp_path
+) -> None:
+    from types import SimpleNamespace
+
+    from stockpulse import runner as runner_mod
+    from stockpulse.runner import _process_live_trade_step
+
+    applied: list[SignalEvent] = []
+
+    def fake_apply(event, **kwargs):
+        applied.append(event)
+        return SimpleNamespace(
+            opened=True,
+            open_trade=None,
+            closed_trade=None,
+            sizing=None,
+        )
+
+    monkeypatch.setattr(runner_mod, "apply_intraday_position_event", fake_apply)
+
+    risk_state = DailySessionRiskState(
+        trade_date=date(2026, 1, 5),
+        starting_equity=Decimal("1000000"),
+        realized_pnl=Decimal("0"),
+        halted=False,
+    )
+    journal = _FakeJournal()
+    notifier = _RecordingNotifier()
+    event = _sample_trade_event()
+    engine = _FakeEngine([event])
+    ctx = _make_live_ctx(
+        tmp_path,
+        risk_state=risk_state,
+        journal=journal,
+        notifier=notifier,
+        engines={"2330": engine},
+    )
+
+    trade = TradePrint(
+        symbol="2330",
+        timestamp=datetime(2026, 1, 5, 9, 31, tzinfo=TAIPEI_TZ),
+        price=Decimal("1005"),
+        size=5,
+        volume=5,
+    )
+    aggregator = cast("LocalBarAggregator", _EmptyAggregator())
+    await _process_live_trade_step(trade, aggregator=aggregator, ctx=ctx)
+
+    assert ctx.emitted_events == [event]
+    assert applied == [event]
+    assert ctx.halted_notified is False
+    assert journal.session_upserts == 1
+    assert len(notifier.sent) == 1
+
+    # Unknown symbols are a no-op and leave the context untouched.
+    ctx.engines = {}
+    aggregator = cast("LocalBarAggregator", _EmptyAggregator())
+    await _process_live_trade_step(trade, aggregator=aggregator, ctx=ctx)
+    assert ctx.emitted_events == [event]
+    assert len(applied) == 1
