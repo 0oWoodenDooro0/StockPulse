@@ -1405,6 +1405,21 @@ def test_cli_scan_backtest_and_journal(
     assert "BAR_PROXY" in bt_res.output
     assert "Backtest Report: 2330" in bt_res.output
     assert "Expectancy" in bt_res.output
+    # Shared summary table renders all standard rows for single-symbol mode too...
+    for row in (
+        "Orderflow Mode",
+        "Trading Days Evaluated",
+        "Win / Loss",
+        "Win Rate",
+        "Gross PnL",
+        "Net PnL",
+        "Profit Factor",
+        "Max Drawdown",
+        "Daily Halts",
+    ):
+        assert row in bt_res.output
+    # ...and the dynamic-mode historical ticker-metadata caveat is dynamic-only.
+    assert "historical ticker-metadata endpoint" not in bt_res.output
 
     journal_res = runner.invoke(app, ["journal", "--mode", "BACKTEST"])
     assert journal_res.exit_code == 0, journal_res.output
@@ -1553,6 +1568,169 @@ def test_backtest_runner_dynamic_daily_selection_and_cli_select(
     )
     assert dyn_res.exit_code == 0, dyn_res.output
     assert "Dynamic Intraday Backtest" in dyn_res.output
+
+
+def test_cli_dynamic_backtest_shared_summary_table_and_metadata_caveat(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from typer.testing import CliRunner
+
+    from stockpulse.cli import app
+    from stockpulse.market.models import TickerMeta
+
+    day_prior = date(2026, 1, 2)
+    day_trade = date(2026, 1, 5)
+    meta = {
+        "2330": TickerMeta(
+            symbol="2330",
+            name="台積電",
+            reference_price=Decimal("100"),
+            limit_up_price=Decimal("110"),
+            limit_down_price=Decimal("90"),
+            board_lot=1000,
+            can_day_trade=True,
+        )
+    }
+    bars_5m = {"2330": _build_prior_5m_profile_bars("2330", day_prior, center="100")}
+    bars_1m = {
+        "2330": _build_impulse_and_trigger_1m_bars(
+            "2330", day_trade, exit_mode="stop_loss"
+        )
+    }
+    fake_rest = _FakeRestClient(meta, bars_5m, bars_1m)
+
+    class _CtxFakeRest:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return fake_rest
+
+        def __exit__(self, *exc) -> None:
+            return None
+
+    monkeypatch.setenv("STOCKPULSE_FUGLE_API_KEY", "test-key")
+    monkeypatch.setenv("STOCKPULSE_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("STOCKPULSE_CANDIDATE_SYMBOLS", "2330")
+    monkeypatch.setattr("stockpulse.cli.FugleRestClient", _CtxFakeRest)
+
+    result = CliRunner().invoke(
+        app, ["backtest", "--dynamic", "--start", "2026-01-05", "--end", "2026-01-05"]
+    )
+    assert result.exit_code == 0, result.output
+    # Shared 14-row summary table renders for dynamic mode (incl. Profit Factor /
+    # Expectancy rows the old dynamic-only table used to omit).
+    for row in (
+        "Orderflow Mode",
+        "Trading Days Evaluated",
+        "Starting Equity",
+        "Ending Equity",
+        "Total Trades",
+        "Win / Loss",
+        "Win Rate",
+        "Gross PnL",
+        "Fees & Tax",
+        "Net PnL",
+        "Profit Factor",
+        "Expectancy",
+        "Max Drawdown",
+        "Daily Halts",
+    ):
+        assert row in result.output, f"missing shared row {row!r}"
+    # Explicit historical ticker-metadata caveat note is printed after the table.
+    flattened = " ".join(result.output.split())
+    assert "current ticker metadata" in flattened
+    assert "can_day_trade/board_lot" in flattened
+    assert "historical ticker-metadata endpoint" in flattened
+
+
+def test_run_dynamic_isolates_meta_failure_and_preserves_zero_lookahead(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from stockpulse.backtest import BacktestRunner
+    from stockpulse.config import AppSettings
+    from stockpulse.market.calendar import TWSessionCalendar
+    from stockpulse.market.models import TickerMeta
+
+    day_prior = date(2026, 1, 2)
+    day_trade = date(2026, 1, 5)
+    good, broken, same_day_only = "2330", "9107", "6488"
+    meta = {
+        good: TickerMeta(
+            symbol=good,
+            name="台積電",
+            reference_price=Decimal("100"),
+            limit_up_price=Decimal("110"),
+            limit_down_price=Decimal("90"),
+            board_lot=1000,
+            can_day_trade=True,
+        ),
+        same_day_only: TickerMeta(
+            symbol=same_day_only,
+            name="聯發科",
+            reference_price=Decimal("40"),
+            limit_up_price=Decimal("44"),
+            limit_down_price=Decimal("36"),
+            board_lot=1000,
+            can_day_trade=True,
+        ),
+    }
+    bars_5m = {
+        good: _build_prior_5m_profile_bars(good, day_prior, center="100")
+        + [
+            _bar(
+                good,
+                datetime(2026, 1, 5, 9, 0, tzinfo=TAIPEI_TZ),
+                5,
+                "101",
+                "108",
+                "101",
+                "107.5",
+                225,
+            )
+        ],
+        # same_day_only has NO prior-session 5m bars: zero look-ahead must skip it.
+        same_day_only: [],
+    }
+    bars_1m = {
+        good: _build_impulse_and_trigger_1m_bars(good, day_trade, exit_mode="stop_loss"),
+        same_day_only: _build_impulse_and_trigger_1m_bars(
+            same_day_only, day_trade, exit_mode="stop_loss"
+        ),
+    }
+    rest = _FakeRestClient(
+        meta,
+        bars_5m,
+        bars_1m,
+        errors={broken: RuntimeError("ticker meta unavailable")},
+    )
+    settings = AppSettings(
+        account_equity=Decimal("1000000"),
+        allow_short=True,
+        enforce_cash_cap=True,
+        data_dir=tmp_path,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="stockpulse.backtest.runner"):
+        report = BacktestRunner(rest, TWSessionCalendar(), settings).run_dynamic(
+            [good, broken, same_day_only], day_trade, day_trade
+        )
+
+    # Per-symbol failure is isolated: degraded log, no crash, candidate still listed.
+    assert any(
+        "status=DEGRADED dynamic_backtest" in rec.getMessage()
+        and broken in rec.getMessage()
+        for rec in caplog.records
+    ), "expected DEGRADED isolation log for broken symbol"
+    assert report.candidate_symbols == [good, broken, same_day_only]
+    # Zero look-ahead: screening consumes only prior-session (2026-01-02) data, so
+    # the same-day-only candidate can never be selected and the broken symbol is skipped.
+    assert report.daily_selections[day_trade] == [good]
+    assert report.per_symbol_trades.get(good, 0) >= 1
+    assert same_day_only not in report.per_symbol_trades
+    assert broken not in report.per_symbol_trades
 
 
 

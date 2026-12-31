@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from collections import defaultdict
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -105,6 +106,15 @@ def _summarize_records(
         for record in trades:
             temp_journal.record_trade(record)
         return temp_journal.summarize(mode=mode)
+
+
+@dataclass(frozen=True)
+class _DynamicHistoryData:
+    """Per-symbol ticker metadata and grouped 1m/5m candles for dynamic replay."""
+
+    meta_by_sym: dict[str, TickerMeta]
+    bars_5m_by_sym: dict[str, dict[date, list[CandleBar]]]
+    bars_1m_by_sym: dict[str, dict[date, list[CandleBar]]]
 
 
 class BacktestRunner:
@@ -299,7 +309,18 @@ class BacktestRunner:
         record_to_journal: bool = False,
         aggressive_profit_roll: bool = False,
     ) -> DynamicBacktestReport:
-        """Replay intraday bars with daily zero-lookahead symbol selection and shared risk."""
+        """Replay intraday bars with daily zero-lookahead dynamic symbol selection.
+
+        Per-day screening consumes only prior-session Volume Profile / POC data,
+        and the shared risk engine enforces board-lot multiples, tick-aligned
+        stops, cash cap, and the 2.0% daily loss halt across the selected basket.
+
+        Note: eligibility is evaluated with the *current* ``fetch_ticker_meta``
+        response (``can_day_trade`` / ``board_lot``) because the Fugle Free Tier
+        exposes no historical ticker-metadata endpoint; day-trade eligibility may
+        therefore diverge from the live session when a listing's status changed
+        inside the replay window.
+        """
         candidates = dedupe_tw_symbols(candidate_symbols)
         if not candidates:
             raise ValueError("candidate_symbols must contain at least one Taiwan symbol")
@@ -328,31 +349,15 @@ class BacktestRunner:
                 daily_halts=0,
             )
 
-        warmup_days = self._calendar.previous_n_trading_days(
+        warmup_start = self._calendar.previous_n_trading_days(
             trading_days[0], PRIOR_POC_LOOKBACK_DAYS
+        )[0]
+        history = self._preload_dynamic_history(
+            candidates,
+            warmup_start=warmup_start,
+            start_date=trading_days[0],
+            end_date=end_date,
         )
-        meta_by_sym: dict[str, TickerMeta] = {}
-        bars_5m_by_sym: dict[str, dict[date, list[CandleBar]]] = {}
-        bars_1m_by_sym: dict[str, dict[date, list[CandleBar]]] = {}
-        for sym in candidates:
-            try:
-                meta_by_sym[sym] = self._rest_client.fetch_ticker_meta(sym)
-                bars_5m_by_sym[sym] = _group_bars_by_day(
-                    self._rest_client.fetch_historical_candles(
-                        sym, warmup_days[0], end_date, timeframe=5
-                    )
-                )
-                bars_1m_by_sym[sym] = _group_bars_by_day(
-                    self._rest_client.fetch_historical_candles(
-                        sym, trading_days[0], end_date, timeframe=1
-                    )
-                )
-            except Exception as exc:
-                logger.warning(
-                    "status=DEGRADED dynamic_backtest symbol=%s cause=%s",
-                    sym,
-                    type(exc).__name__,
-                )
 
         risk_engine = IntradayRiskEngine(
             starting_equity,
@@ -371,119 +376,35 @@ class BacktestRunner:
             if current_equity <= Decimal("0"):
                 break
             prior_days = self._calendar.previous_n_trading_days(day, PRIOR_POC_LOOKBACK_DAYS)
-            prev_day = prior_days[-1]
-            evals = []
-            prior_profiles: dict[str, VolumeProfile] = {}
-
-            for sym, meta in meta_by_sym.items():
-                prior_5m = sorted(
-                    bars_5m_by_sym[sym].get(prev_day, []), key=_bar_completion_key
-                )
-                if not prior_5m:
-                    continue
-                prior_profile = build_volume_profile_from_bars(prior_5m)
-                if prior_profile is None:
-                    continue
-                prior_profiles[sym] = prior_profile
-                # Prior session's final close is Taiwan's statutory reference price for `day`.
-                evals.append(
-                    evaluate_candidate(
-                        symbol=sym,
-                        name=meta.name,
-                        reference_price=prior_5m[-1].close,
-                        board_lot=meta.board_lot,
-                        can_day_trade=meta.can_day_trade,
-                        can_buy_day_trade=meta.can_buy_day_trade,
-                        prior_bars=prior_5m,
-                        prior_trade_date=prev_day,
-                        equity_budget=current_equity,
-                        allow_short=self._settings.allow_short,
-                        fee_discount=self._settings.broker_fee_discount,
-                    )
-                )
-
-            selection = rank_daily_candidates(
-                evals,
-                trade_date=day,
-                prior_trade_date=prev_day,
-                equity_budget=current_equity,
-                max_symbols=cap,
+            selected, prior_profiles = self._screen_dynamic_day(
+                day=day,
+                prior_days=prior_days,
+                current_equity=current_equity,
+                cap=cap,
+                history=history,
             )
-            selected = selection.selected_symbols
             daily_selections[day] = selected
+            if not selected:
+                continue
 
-            if selected:
-                risk_engine.reset_for_day(day, current_equity)
-                trading_days_evaluated += 1
-                engines: dict[str, SymbolAuctionEngine] = {}
-                for sym in selected:
-                    meta = meta_by_sym[sym]
-                    prior_profile = prior_profiles[sym]
-                    prior_pocs = compute_untouched_prior_pocs(bars_5m_by_sym[sym], prior_days)
-                    engines[sym] = SymbolAuctionEngine(
-                        sym,
-                        prior_profile,
-                        prior_pocs=prior_pocs,
-                        allow_short=self._settings.allow_short,
-                        can_day_trade=meta.can_day_trade,
-                        orderflow_mode=OrderflowMode.BAR_PROXY,
-                    )
-
-                merged_bars: list[CandleBar] = []
-                for sym in selected:
-                    merged_bars.extend(bars_1m_by_sym[sym].get(day, []))
-                    merged_bars.extend(bars_5m_by_sym[sym].get(day, []))
-                merged_bars.sort(key=lambda b: (_bar_completion_key(b), b.symbol))
-
-                open_trades: dict[str, OpenIntradayTrade | None] = {sym: None for sym in selected}
-                last_close: dict[str, Decimal] = {}
-                last_ts: dict[str, datetime] = {}
-
-                for bar in merged_bars:
-                    sym = bar.symbol
-                    engine = engines[sym]
-                    last_close[sym] = bar.close
-                    last_ts[sym] = bar.timestamp.astimezone(TAIPEI_TZ)
-                    events = (
-                        engine.on_1m_bar(bar)
-                        if bar.timeframe_minutes == 1
-                        else engine.on_5m_bar(bar)
-                    )
-                    open_trades[sym] = self._process_events(
-                        events=events,
-                        day=day,
-                        board_lot=meta_by_sym[sym].board_lot,
-                        engine=engine,
-                        risk_engine=risk_engine,
-                        open_trade=open_trades[sym],
-                        trades=trades,
-                        record_to_journal=record_to_journal,
-                        aggressive_profit_roll=aggressive_profit_roll,
-                    )
-
-                for sym in selected:
-                    if open_trades[sym] is not None and sym in last_close:
-                        eod_ts = datetime.combine(day, EOD_FLATTEN_TIME, tzinfo=TAIPEI_TZ)
-                        flatten_ts = max(eod_ts, last_ts[sym]) if sym in last_ts else eod_ts
-                        eod_event = engines[sym].check_eod_flatten(flatten_ts, last_close[sym])
-                        if eod_event is not None:
-                            open_trades[sym] = self._process_events(
-                                events=[eod_event],
-                                day=day,
-                                board_lot=meta_by_sym[sym].board_lot,
-                                engine=engines[sym],
-                                risk_engine=risk_engine,
-                                open_trade=open_trades[sym],
-                                trades=trades,
-                                record_to_journal=record_to_journal,
-                                aggressive_profit_roll=aggressive_profit_roll,
-                            )
-
-                if risk_engine.state.halted:
-                    daily_halts += 1
-                current_equity += risk_engine.state.realized_pnl
-                if record_to_journal and self._journal is not None:
-                    self._journal.upsert_daily_session(risk_engine.state)
+            risk_engine.reset_for_day(day, current_equity)
+            trading_days_evaluated += 1
+            self._replay_dynamic_session(
+                day=day,
+                prior_days=prior_days,
+                selected=selected,
+                history=history,
+                prior_profiles=prior_profiles,
+                risk_engine=risk_engine,
+                trades=trades,
+                record_to_journal=record_to_journal,
+                aggressive_profit_roll=aggressive_profit_roll,
+            )
+            if risk_engine.state.halted:
+                daily_halts += 1
+            current_equity += risk_engine.state.realized_pnl
+            if record_to_journal and self._journal is not None:
+                self._journal.upsert_daily_session(risk_engine.state)
 
         summary = _summarize_records(trades)
         per_sym_pnl: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
@@ -507,6 +428,182 @@ class BacktestRunner:
             per_symbol_net_pnl=dict(per_sym_pnl),
             per_symbol_trades=dict(per_sym_count),
         )
+
+    def _preload_dynamic_history(
+        self,
+        candidates: Sequence[str],
+        *,
+        warmup_start: date,
+        start_date: date,
+        end_date: date,
+    ) -> _DynamicHistoryData:
+        """Fetch per-symbol meta + 1m/5m candles, isolating per-symbol failures.
+
+        A symbol whose metadata or candles cannot be fetched is logged as
+        ``status=DEGRADED dynamic_backtest`` and skipped for the whole replay
+        instead of aborting the run. Ticker metadata is always the current
+        snapshot (Fugle Free Tier has no historical ticker-meta endpoint).
+        """
+        meta_by_sym: dict[str, TickerMeta] = {}
+        bars_5m_by_sym: dict[str, dict[date, list[CandleBar]]] = {}
+        bars_1m_by_sym: dict[str, dict[date, list[CandleBar]]] = {}
+        for sym in candidates:
+            try:
+                meta_by_sym[sym] = self._rest_client.fetch_ticker_meta(sym)
+                bars_5m_by_sym[sym] = _group_bars_by_day(
+                    self._rest_client.fetch_historical_candles(
+                        sym, warmup_start, end_date, timeframe=5
+                    )
+                )
+                bars_1m_by_sym[sym] = _group_bars_by_day(
+                    self._rest_client.fetch_historical_candles(
+                        sym, start_date, end_date, timeframe=1
+                    )
+                )
+            except Exception as exc:
+                logger.warning(
+                    "status=DEGRADED dynamic_backtest symbol=%s cause=%s",
+                    sym,
+                    type(exc).__name__,
+                )
+        return _DynamicHistoryData(
+            meta_by_sym=meta_by_sym,
+            bars_5m_by_sym=bars_5m_by_sym,
+            bars_1m_by_sym=bars_1m_by_sym,
+        )
+
+    def _screen_dynamic_day(
+        self,
+        *,
+        day: date,
+        prior_days: list[date],
+        current_equity: Decimal,
+        cap: int,
+        history: _DynamicHistoryData,
+    ) -> tuple[list[str], dict[str, VolumeProfile]]:
+        """Rank candidates for ``day`` using strictly prior-session data (zero look-ahead).
+
+        Returns the selected symbols plus each candidate's prior-session Volume
+        Profile so the replay step can rebuild engines deterministically.
+        """
+        prev_day = prior_days[-1]
+        evals = []
+        prior_profiles: dict[str, VolumeProfile] = {}
+
+        for sym, meta in history.meta_by_sym.items():
+            prior_5m = sorted(
+                history.bars_5m_by_sym[sym].get(prev_day, []), key=_bar_completion_key
+            )
+            if not prior_5m:
+                continue
+            prior_profile = build_volume_profile_from_bars(prior_5m)
+            if prior_profile is None:
+                continue
+            prior_profiles[sym] = prior_profile
+            # Prior session's final close is Taiwan's statutory reference price for `day`.
+            evals.append(
+                evaluate_candidate(
+                    symbol=sym,
+                    name=meta.name,
+                    reference_price=prior_5m[-1].close,
+                    board_lot=meta.board_lot,
+                    can_day_trade=meta.can_day_trade,
+                    can_buy_day_trade=meta.can_buy_day_trade,
+                    prior_bars=prior_5m,
+                    prior_trade_date=prev_day,
+                    equity_budget=current_equity,
+                    allow_short=self._settings.allow_short,
+                    fee_discount=self._settings.broker_fee_discount,
+                )
+            )
+
+        selection = rank_daily_candidates(
+            evals,
+            trade_date=day,
+            prior_trade_date=prev_day,
+            equity_budget=current_equity,
+            max_symbols=cap,
+        )
+        return selection.selected_symbols, prior_profiles
+
+    def _replay_dynamic_session(
+        self,
+        *,
+        day: date,
+        prior_days: list[date],
+        selected: Sequence[str],
+        history: _DynamicHistoryData,
+        prior_profiles: dict[str, VolumeProfile],
+        risk_engine: IntradayRiskEngine,
+        trades: list[JournalTradeRecord],
+        record_to_journal: bool,
+        aggressive_profit_roll: bool,
+    ) -> None:
+        """Replay one selected day: per-symbol engines, merged bars, EOD flatten.
+
+        Mutates ``risk_engine`` state and appends closed trades to ``trades``;
+        halt accounting, equity roll-forward, and journal snapshotting stay with
+        the caller.
+        """
+        engines: dict[str, SymbolAuctionEngine] = {}
+        for sym in selected:
+            meta = history.meta_by_sym[sym]
+            engines[sym] = SymbolAuctionEngine(
+                sym,
+                prior_profiles[sym],
+                prior_pocs=compute_untouched_prior_pocs(history.bars_5m_by_sym[sym], prior_days),
+                allow_short=self._settings.allow_short,
+                can_day_trade=meta.can_day_trade,
+                orderflow_mode=OrderflowMode.BAR_PROXY,
+            )
+
+        merged_bars: list[CandleBar] = []
+        for sym in selected:
+            merged_bars.extend(history.bars_1m_by_sym[sym].get(day, []))
+            merged_bars.extend(history.bars_5m_by_sym[sym].get(day, []))
+        merged_bars.sort(key=lambda b: (_bar_completion_key(b), b.symbol))
+
+        open_trades: dict[str, OpenIntradayTrade | None] = {sym: None for sym in selected}
+        last_close: dict[str, Decimal] = {}
+        last_ts: dict[str, datetime] = {}
+
+        for bar in merged_bars:
+            sym = bar.symbol
+            engine = engines[sym]
+            last_close[sym] = bar.close
+            last_ts[sym] = bar.timestamp.astimezone(TAIPEI_TZ)
+            events = (
+                engine.on_1m_bar(bar) if bar.timeframe_minutes == 1 else engine.on_5m_bar(bar)
+            )
+            open_trades[sym] = self._process_events(
+                events=events,
+                day=day,
+                board_lot=history.meta_by_sym[sym].board_lot,
+                engine=engine,
+                risk_engine=risk_engine,
+                open_trade=open_trades[sym],
+                trades=trades,
+                record_to_journal=record_to_journal,
+                aggressive_profit_roll=aggressive_profit_roll,
+            )
+
+        for sym in selected:
+            if open_trades[sym] is not None and sym in last_close:
+                eod_ts = datetime.combine(day, EOD_FLATTEN_TIME, tzinfo=TAIPEI_TZ)
+                flatten_ts = max(eod_ts, last_ts[sym])
+                eod_event = engines[sym].check_eod_flatten(flatten_ts, last_close[sym])
+                if eod_event is not None:
+                    open_trades[sym] = self._process_events(
+                        events=[eod_event],
+                        day=day,
+                        board_lot=history.meta_by_sym[sym].board_lot,
+                        engine=engines[sym],
+                        risk_engine=risk_engine,
+                        open_trade=open_trades[sym],
+                        trades=trades,
+                        record_to_journal=record_to_journal,
+                        aggressive_profit_roll=aggressive_profit_roll,
+                    )
 
     def _process_events(
         self,
