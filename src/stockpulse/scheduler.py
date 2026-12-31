@@ -539,21 +539,11 @@ async def run_trading_session(
     if completed_session:
         if is_swing and swing_risk_engine is not None:
             journal.upsert_portfolio_state(swing_risk_engine.state, mode="swing")
-            day_trades = [
-                t
-                for t in journal.list_trades(mode="SWING_LIVE")
-                if t.trade_date == window.trade_date
-            ]
+            day_trades = journal.list_trades(mode="SWING_LIVE", trade_date=window.trade_date)
         else:
             enforce_eod_flatten(_now_taipei(clock))
-            day_trades = [
-                t for t in journal.list_trades(mode="LIVE") if t.trade_date == window.trade_date
-            ]
-        day_events = [
-            ev
-            for ev in journal.list_signal_events()
-            if ev["timestamp"].astimezone(TAIPEI_TZ).date() == window.trade_date
-        ]
+            day_trades = journal.list_trades(mode="LIVE", trade_date=window.trade_date)
+        day_events = journal.list_signal_events(trade_date=window.trade_date)
         signal_counts = Counter(str(ev["event_type"]) for ev in day_events)
         notifier.send_payload(
             notifier.format_eod_summary_embed(

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Callable
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -839,6 +839,143 @@ def test_journal_trades_filtering_and_summary_metrics(tmp_path: Path) -> None:
 
         with pytest.raises(ValueError):
             journal.list_trades(days=0)
+
+
+def test_journal_list_trades_by_exact_trade_date(tmp_path: Path) -> None:
+    tz = ZoneInfo("Asia/Taipei")
+    day_a = date(2026, 12, 29)
+    day_b = date(2026, 12, 30)
+
+    def make(symbol: str, trade_day: date, mode: str) -> JournalTradeRecord:
+        return JournalTradeRecord(
+            trade_date=trade_day,
+            symbol=symbol,
+            side=TradeSide.LONG,
+            mode=mode,
+            entry_time=datetime(trade_day.year, trade_day.month, trade_day.day, 9, 10, tzinfo=tz),
+            exit_time=datetime(trade_day.year, trade_day.month, trade_day.day, 9, 30, tzinfo=tz),
+            entry_price=Decimal("100"),
+            exit_price=Decimal("102"),
+            stop_price=Decimal("99"),
+            shares=1000,
+            gross_pnl=Decimal("2000"),
+            fees_and_tax=Decimal("200"),
+            net_pnl=Decimal("1800"),
+        )
+
+    with IntradayJournal(tmp_path / "journal.db") as journal:
+        journal.record_trade(make("2330", day_a, "LIVE"))
+        journal.record_trade(make("2330", day_b, "LIVE"))
+        journal.record_trade(make("2317", day_b, "SWING_LIVE"))
+
+        by_date = journal.list_trades(trade_date=day_b)
+        assert [t.symbol for t in by_date] == ["2330", "2317"]
+        assert all(t.trade_date == day_b for t in by_date)
+
+        by_date_mode = journal.list_trades(mode="SWING_LIVE", trade_date=day_b)
+        assert [t.symbol for t in by_date_mode] == ["2317"]
+
+        # days and trade_date are mutually exclusive filters
+        with pytest.raises(ValueError):
+            journal.list_trades(days=7, trade_date=day_b)
+        # datetime is not a valid trade_date even though it subclasses date
+        with pytest.raises(ValueError):
+            journal.list_trades(trade_date=datetime(2026, 12, 30, 9, 0, tzinfo=tz))
+
+
+def test_journal_list_signal_events_by_trade_date_normalizes_taipei_time(tmp_path: Path) -> None:
+    tz = ZoneInfo("Asia/Taipei")
+    with IntradayJournal(tmp_path / "journal.db") as journal:
+        # 2026-12-29T16:30:00+00:00 == 2026-12-30T00:30:00+08:00 -> belongs to 2026-12-30
+        utc_instant = datetime(2026, 12, 29, 16, 30, tzinfo=UTC)
+        journal.record_signal_event(
+            timestamp=utc_instant,
+            symbol="2330",
+            event_type="OUT_OF_BALANCE",
+        )
+        journal.record_signal_event(
+            timestamp=datetime(2026, 12, 29, 10, 0, tzinfo=tz),
+            symbol="2317",
+            event_type="ENTRY_TRIGGER",
+        )
+        naive = datetime(2026, 12, 28, 9, 30)
+        journal.record_signal_event(timestamp=naive, symbol="2454", event_type="LVN_ALERT")
+
+        day30 = journal.list_signal_events(trade_date=date(2026, 12, 30))
+        assert [ev["symbol"] for ev in day30] == ["2330"]
+        # instant equality: normalized +08:00 storage roundtrips to the same instant
+        assert day30[0]["timestamp"] == utc_instant
+
+        day29 = journal.list_signal_events(trade_date=date(2026, 12, 29))
+        assert [ev["symbol"] for ev in day29] == ["2317"]
+
+        # naive datetimes roundtrip unchanged
+        day28 = journal.list_signal_events(trade_date=date(2026, 12, 28))
+        assert [ev["symbol"] for ev in day28] == ["2454"]
+        assert day28[0]["timestamp"] == naive
+
+        # trade_date composes with symbol / event_type filters
+        combined = journal.list_signal_events(
+            symbol="2330", event_type="OUT_OF_BALANCE", trade_date=date(2026, 12, 30)
+        )
+        assert [ev["symbol"] for ev in combined] == ["2330"]
+        assert journal.list_signal_events(symbol="2330", trade_date=date(2026, 12, 29)) == []
+
+        with pytest.raises(ValueError):
+            journal.list_signal_events(trade_date=datetime(2026, 12, 30, tzinfo=tz))
+
+
+def test_journal_trade_date_filters_use_indexed_sql(tmp_path: Path) -> None:
+    tz = ZoneInfo("Asia/Taipei")
+    with IntradayJournal(tmp_path / "journal.db") as journal:
+        for i in range(5):
+            day = date(2026, 12, 20) + timedelta(days=i)
+            journal.record_trade(
+                JournalTradeRecord(
+                    trade_date=day,
+                    symbol="2330",
+                    side=TradeSide.LONG,
+                    mode="LIVE",
+                    entry_time=datetime(day.year, day.month, day.day, 9, 10, tzinfo=tz),
+                    exit_time=datetime(day.year, day.month, day.day, 9, 30, tzinfo=tz),
+                    entry_price=Decimal("100"),
+                    exit_price=Decimal("102"),
+                    stop_price=Decimal("99"),
+                    shares=1000,
+                    gross_pnl=Decimal("2000"),
+                    fees_and_tax=Decimal("200"),
+                    net_pnl=Decimal("1800"),
+                )
+            )
+            journal.record_signal_event(
+                timestamp=datetime(day.year, day.month, day.day, 9, 31, tzinfo=tz),
+                symbol="2330",
+                event_type="OUT_OF_BALANCE",
+            )
+
+        plan_rows = journal._conn.execute(
+            "EXPLAIN QUERY PLAN "
+            "SELECT id, trade_date, symbol, side, mode, entry_time, exit_time, "
+            "entry_price, exit_price, stop_price, shares, gross_pnl, fees_and_tax, "
+            "net_pnl, r_multiple, exit_reason, notes "
+            "FROM trades WHERE trade_date = ? AND mode = ? "
+            "ORDER BY trade_date ASC, exit_time ASC, id ASC",
+            ("2026-12-22", "LIVE"),
+        ).fetchall()
+        plan_text = " ".join(str(dict(row)) for row in plan_rows)
+        assert "idx_trades_date_mode" in plan_text
+        assert "SCAN" not in plan_text
+
+        plan_rows = journal._conn.execute(
+            "EXPLAIN QUERY PLAN "
+            "SELECT id, timestamp, symbol, event_type, side, price, details_json "
+            "FROM signal_events WHERE timestamp >= ? AND timestamp < ? "
+            "ORDER BY timestamp ASC, id ASC",
+            ("2026-12-22", "2026-12-23"),
+        ).fetchall()
+        plan_text = " ".join(str(dict(row)) for row in plan_rows)
+        assert "idx_signal_events_timestamp" in plan_text
+        assert "SCAN" not in plan_text
 
 
 def test_journal_preserves_exact_decimal_precision(tmp_path: Path) -> None:
