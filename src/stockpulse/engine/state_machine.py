@@ -104,6 +104,50 @@ def _safe_step_down(price: Decimal, ticks: int) -> Decimal:
         return Decimal("0.01")
 
 
+def _is_adverse_or_equal(side: TradeSide, price: Decimal, level: Decimal) -> bool:
+    return price <= level if side == TradeSide.LONG else price >= level
+
+
+def _is_favorable_or_equal(side: TradeSide, price: Decimal, level: Decimal) -> bool:
+    return price >= level if side == TradeSide.LONG else price <= level
+
+
+def _is_strictly_favorable(side: TradeSide, price: Decimal, level: Decimal) -> bool:
+    return price > level if side == TradeSide.LONG else price < level
+
+
+def _is_strictly_adverse(side: TradeSide, price: Decimal, level: Decimal) -> bool:
+    return price < level if side == TradeSide.LONG else price > level
+
+
+def _adverse_extreme(side: TradeSide, a: Decimal, b: Decimal) -> Decimal:
+    return min(a, b) if side == TradeSide.LONG else max(a, b)
+
+
+def _favorable_extreme(side: TradeSide, a: Decimal, b: Decimal) -> Decimal:
+    return max(a, b) if side == TradeSide.LONG else min(a, b)
+
+
+def _step_protective_stop(side: TradeSide, level: Decimal, ticks: int) -> Decimal:
+    return _safe_step_down(level, ticks) if side == TradeSide.LONG else step_ticks(level, ticks)
+
+
+def _round_adverse(side: TradeSide, price: Decimal) -> Decimal:
+    return round_to_tick(price, "down") if side == TradeSide.LONG else round_to_tick(price, "up")
+
+
+def _pro_aggressor(side: TradeSide) -> AggressorSide:
+    return AggressorSide.BUY if side == TradeSide.LONG else AggressorSide.SELL
+
+
+def _is_counter_delta(side: TradeSide, delta: int) -> bool:
+    return delta < 0 if side == TradeSide.LONG else delta > 0
+
+
+def _is_pro_cvd(side: TradeSide, cvd: int) -> bool:
+    return cvd > 0 if side == TradeSide.LONG else cvd < 0
+
+
 class SymbolAuctionEngine:
     """Deterministic Direction -> Location -> Trigger Auction Market Theory state machine."""
 
@@ -370,91 +414,62 @@ class SymbolAuctionEngine:
         stop_reason = "trailing_stop_hit" if is_trail else "stop_loss_hit"
         has_poc_target = not pos.is_trend_extension and pos.target_poc is not None
 
-        if pos.side == TradeSide.LONG:
-            # 1) Gap open at or below stop fills at actual open/trade price.
-            if open_price <= pos.stop_price:
-                event = self._position_event(ts, pos, stop_event_type, open_price, stop_reason)
-                self.mark_position_closed()
-                return [event]
+        side = pos.side
+        adverse_px = low if side == TradeSide.LONG else high
+        favorable_px = high if side == TradeSide.LONG else low
 
-            # 2) Gap open at or above target POC fills before any later intrabar pullback.
-            if has_poc_target and pos.target_poc is not None and open_price >= pos.target_poc:
-                event = self._position_event(
-                    ts, pos, SignalEventType.TAKE_PROFIT_POC, open_price, "prior_poc_reached"
-                )
-                self.mark_position_closed()
-                return [event]
-
-            # 3) Intrabar stop loss / trailing stop takes priority over intrabar target.
-            if low <= pos.stop_price:
-                event = self._position_event(ts, pos, stop_event_type, pos.stop_price, stop_reason)
-                self.mark_position_closed()
-                return [event]
-
-            # 4) Non-extension intrabar POC take-profit.
-            if has_poc_target and pos.target_poc is not None and high >= pos.target_poc:
-                event = self._position_event(
-                    ts, pos, SignalEventType.TAKE_PROFIT_POC, pos.target_poc, "prior_poc_reached"
-                )
-                self.mark_position_closed()
-                return [event]
-
-            # 5) Move to Cost-Adjusted Break-Even once price clears both retest extreme and BE.
-            be_stop = (
-                pos.cost_adjusted_be if pos.cost_adjusted_be is not None else pos.entry_price
-            )
-            if not pos.moved_to_be and high > pos.retest_extreme and high > be_stop:
-                pos.moved_to_be = True
-                if be_stop > pos.stop_price:
-                    pos.stop_price = be_stop
-                    return [
-                        self._position_event(
-                            ts,
-                            pos,
-                            SignalEventType.MOVE_TO_BE,
-                            high,
-                            "retest_extreme_broken",
-                            include_retest_extreme=True,
-                        )
-                    ]
-            return []
-
-        # SHORT position management
-        if open_price >= pos.stop_price:
+        # 1) Gap open at or beyond stop fills at actual open/trade price.
+        if _is_adverse_or_equal(side, open_price, pos.stop_price):
             event = self._position_event(ts, pos, stop_event_type, open_price, stop_reason)
             self.mark_position_closed()
             return [event]
 
-        if has_poc_target and pos.target_poc is not None and open_price <= pos.target_poc:
+        # 2) Gap open at or beyond target POC fills before any later intrabar pullback.
+        if (
+            has_poc_target
+            and pos.target_poc is not None
+            and _is_favorable_or_equal(side, open_price, pos.target_poc)
+        ):
             event = self._position_event(
                 ts, pos, SignalEventType.TAKE_PROFIT_POC, open_price, "prior_poc_reached"
             )
             self.mark_position_closed()
             return [event]
 
-        if high >= pos.stop_price:
+        # 3) Intrabar stop loss / trailing stop takes priority over intrabar target.
+        if _is_adverse_or_equal(side, adverse_px, pos.stop_price):
             event = self._position_event(ts, pos, stop_event_type, pos.stop_price, stop_reason)
             self.mark_position_closed()
             return [event]
 
-        if has_poc_target and pos.target_poc is not None and low <= pos.target_poc:
+        # 4) Non-extension intrabar POC take-profit.
+        if (
+            has_poc_target
+            and pos.target_poc is not None
+            and _is_favorable_or_equal(side, favorable_px, pos.target_poc)
+        ):
             event = self._position_event(
                 ts, pos, SignalEventType.TAKE_PROFIT_POC, pos.target_poc, "prior_poc_reached"
             )
             self.mark_position_closed()
             return [event]
 
+        # 5) Move to Cost-Adjusted Break-Even once price clears both retest extreme and BE.
         be_stop = pos.cost_adjusted_be if pos.cost_adjusted_be is not None else pos.entry_price
-        if not pos.moved_to_be and low < pos.retest_extreme and low < be_stop:
+        if (
+            not pos.moved_to_be
+            and _is_strictly_favorable(side, favorable_px, pos.retest_extreme)
+            and _is_strictly_favorable(side, favorable_px, be_stop)
+        ):
             pos.moved_to_be = True
-            if be_stop < pos.stop_price:
+            if _is_strictly_favorable(side, be_stop, pos.stop_price):
                 pos.stop_price = be_stop
                 return [
                     self._position_event(
                         ts,
                         pos,
                         SignalEventType.MOVE_TO_BE,
-                        low,
+                        favorable_px,
                         "retest_extreme_broken",
                         include_retest_extreme=True,
                     )
@@ -466,44 +481,27 @@ class SymbolAuctionEngine:
         if pos is None or not pos.is_trend_extension:
             return
 
-        if pos.side == TradeSide.LONG:
-            if self._trail_best_extreme is None:
-                self._trail_best_extreme = bar.high
-                return
-            if bar.high > self._trail_best_extreme:
-                if self._trail_pullback_extreme is not None:
-                    pullback_tick = round_to_tick(self._trail_pullback_extreme, "nearest")
-                    candidate = _safe_step_down(pullback_tick, 1)
-                    if candidate > pos.stop_price:
-                        pos.stop_price = candidate
-                        pos.trailing_stop_price = candidate
-                self._trail_best_extreme = bar.high
-                self._trail_pullback_extreme = None
-            else:
-                self._trail_pullback_extreme = (
-                    bar.low
-                    if self._trail_pullback_extreme is None
-                    else min(self._trail_pullback_extreme, bar.low)
-                )
-            return
+        side = pos.side
+        favorable_px = bar.high if side == TradeSide.LONG else bar.low
+        adverse_px = bar.low if side == TradeSide.LONG else bar.high
 
-        # SHORT trailing stop
         if self._trail_best_extreme is None:
-            self._trail_best_extreme = bar.low
+            self._trail_best_extreme = favorable_px
             return
-        if bar.low < self._trail_best_extreme:
+        if _is_strictly_favorable(side, favorable_px, self._trail_best_extreme):
             if self._trail_pullback_extreme is not None:
-                candidate = step_ticks(round_to_tick(self._trail_pullback_extreme, "nearest"), 1)
-                if candidate < pos.stop_price:
+                pullback_tick = round_to_tick(self._trail_pullback_extreme, "nearest")
+                candidate = _step_protective_stop(side, pullback_tick, 1)
+                if _is_strictly_favorable(side, candidate, pos.stop_price):
                     pos.stop_price = candidate
                     pos.trailing_stop_price = candidate
-            self._trail_best_extreme = bar.low
+            self._trail_best_extreme = favorable_px
             self._trail_pullback_extreme = None
         else:
             self._trail_pullback_extreme = (
-                bar.high
+                adverse_px
                 if self._trail_pullback_extreme is None
-                else max(self._trail_pullback_extreme, bar.high)
+                else _adverse_extreme(side, self._trail_pullback_extreme, adverse_px)
             )
 
     def _emit_lvn_alert(
@@ -528,6 +526,159 @@ class SymbolAuctionEngine:
             cvd=self.current_cvd,
             reason="impulse_lvn_retest",
         )
+
+    def _record_lvn_retest_trade(
+        self,
+        side: TradeSide,
+        trade: TradePrint,
+        big_trade: BigTradeEvent | None,
+    ) -> None:
+        self._retest_extreme = (
+            trade.price
+            if self._retest_extreme is None
+            else _adverse_extreme(side, self._retest_extreme, trade.price)
+        )
+        agg = self._tick_tracker.last_aggressor
+        if (
+            big_trade is not None
+            and big_trade.aggressor == _pro_aggressor(side)
+            and _is_counter_delta(side, self._retest_delta_acc)
+        ):
+            self._retest_big_trade = big_trade
+            self._retest_counter_flow_seen = True
+        if agg == AggressorSide.BUY:
+            self._retest_delta_acc += trade.size
+        elif agg == AggressorSide.SELL:
+            self._retest_delta_acc -= trade.size
+
+    def _evaluate_lvn_retest_1m_bar(
+        self,
+        side: TradeSide,
+        bar: CandleBar,
+        bar_big_trade: BigTradeEvent | None,
+        bar_delta: int,
+    ) -> SignalEvent | None:
+        assert self.active_lvn is not None
+        adverse_px = bar.low if side == TradeSide.LONG else bar.high
+        favorable_px = bar.high if side == TradeSide.LONG else bar.low
+
+        self._retest_extreme = (
+            adverse_px
+            if self._retest_extreme is None
+            else _adverse_extreme(side, self._retest_extreme, adverse_px)
+        )
+        if self.orderflow_mode == OrderflowMode.BAR_PROXY:
+            if (
+                bar_big_trade is not None
+                and bar_big_trade.aggressor == _pro_aggressor(side)
+                and _is_counter_delta(side, self._retest_delta_acc)
+            ):
+                self._retest_big_trade = bar_big_trade
+                self._retest_counter_flow_seen = True
+            self._retest_delta_acc += bar_delta
+
+        # If bar closed decisively past the LVN against the trend, absorption failed.
+        if _is_strictly_adverse(side, bar.close, self.active_lvn):
+            self._retest_big_trade = None
+            self._retest_counter_flow_seen = False
+            self._retest_delta_acc = 0
+            self._retest_extreme = None
+            return None
+
+        if (
+            self._retest_counter_flow_seen
+            and self._retest_big_trade is not None
+            and _is_pro_cvd(side, self.current_cvd)
+            and is_full_body_confirmation(bar, side, self.active_lvn)
+        ):
+            stop_anchors = [self._retest_big_trade.price, self.active_lvn]
+            if self._retest_extreme is not None:
+                stop_anchors.append(self._retest_extreme)
+            outer_anchor = min(stop_anchors) if side == TradeSide.LONG else max(stop_anchors)
+            stop_price = _step_protective_stop(side, _round_adverse(side, outer_anchor), 1)
+            is_ext, target_poc = self._is_trend_extension(side, bar.close)
+            retest_swing = (
+                _favorable_extreme(side, self.impulse_extreme, favorable_px)
+                if self.impulse_extreme is not None
+                else favorable_px
+            )
+            reason = (
+                "absorption_big_trade_full_body_long"
+                if side == TradeSide.LONG
+                else "absorption_big_trade_full_body_short"
+            )
+            # Consume big trade so subsequent bars cannot re-fire without fresh confirmation.
+            self._retest_big_trade = None
+            return SignalEvent(
+                timestamp=bar.timestamp,
+                symbol=self.symbol,
+                event_type=SignalEventType.ENTRY_TRIGGER,
+                side=side,
+                price=bar.close,
+                orderflow_mode=self.orderflow_mode,
+                stop_price=stop_price,
+                target_poc=target_poc,
+                retest_extreme=retest_swing,
+                lvn_price=self.active_lvn,
+                is_trend_extension=is_ext,
+                cvd=self.current_cvd,
+                reason=reason,
+            )
+        return None
+
+    def _enter_imbalance(self, side: TradeSide, bar: CandleBar, cvd: int) -> SignalEvent:
+        self.state = (
+            EngineState.IMBALANCE_LONG if side == TradeSide.LONG else EngineState.IMBALANCE_SHORT
+        )
+        self._impulse_start_ts = bar.timestamp
+        self.impulse_origin = (
+            min(bar.low, self.prior_profile.vah)
+            if side == TradeSide.LONG
+            else max(bar.high, self.prior_profile.val)
+        )
+        self.impulse_extreme = bar.high if side == TradeSide.LONG else bar.low
+        self._recompute_impulse_lvns()
+        self._armed_lvns.clear()
+        self._last_imbalance_price = bar.close
+        self._arm_cleared_lvns(side, bar.close, bar.close, armed_at=None)
+        is_ext, target_poc = self._is_trend_extension(side, bar.close)
+        reason = (
+            "5m_close_above_vah_with_positive_cvd"
+            if side == TradeSide.LONG
+            else "5m_close_below_val_with_negative_cvd"
+        )
+        return SignalEvent(
+            timestamp=bar.timestamp,
+            symbol=self.symbol,
+            event_type=SignalEventType.OUT_OF_BALANCE,
+            side=side,
+            price=bar.close,
+            orderflow_mode=self.orderflow_mode,
+            target_poc=target_poc,
+            is_trend_extension=is_ext,
+            cvd=cvd,
+            reason=reason,
+        )
+
+    def _update_imbalance_5m_bar(self, side: TradeSide, bar: CandleBar) -> None:
+        opposite_va = self.prior_profile.val if side == TradeSide.LONG else self.prior_profile.vah
+        if _is_strictly_adverse(side, bar.close, opposite_va):
+            self._reset_to_balanced()
+            return
+        favorable_px = bar.high if side == TradeSide.LONG else bar.low
+        self.impulse_extreme = (
+            favorable_px
+            if self.impulse_extreme is None
+            else _favorable_extreme(side, self.impulse_extreme, favorable_px)
+        )
+        self._recompute_impulse_lvns()
+        imbalance_state = (
+            EngineState.IMBALANCE_LONG if side == TradeSide.LONG else EngineState.IMBALANCE_SHORT
+        )
+        if self.state == imbalance_state:
+            active_set = set(self.active_lvns)
+            self._armed_lvns = {k: v for k, v in self._armed_lvns.items() if k in active_set}
+            self._arm_cleared_lvns(side, bar.close, bar.close, armed_at=None)
 
     def on_trade(self, trade: TradePrint) -> list[SignalEvent]:
         """Process one live trade print in ``TICK_AGGRESSOR`` mode."""
@@ -579,43 +730,13 @@ class SymbolAuctionEngine:
                 )
                 self._last_imbalance_price = trade.price
 
-        if self.state == EngineState.LVN_ALERT_LONG:
-            self._retest_extreme = (
-                trade.price
-                if self._retest_extreme is None
-                else min(self._retest_extreme, trade.price)
+        if self.state in (EngineState.LVN_ALERT_LONG, EngineState.LVN_ALERT_SHORT):
+            alert_side = (
+                TradeSide.LONG
+                if self.state == EngineState.LVN_ALERT_LONG
+                else TradeSide.SHORT
             )
-            agg = self._tick_tracker.last_aggressor
-            if (
-                big_trade is not None
-                and big_trade.aggressor == AggressorSide.BUY
-                and self._retest_delta_acc < 0
-            ):
-                self._retest_big_trade = big_trade
-                self._retest_counter_flow_seen = True
-            if agg == AggressorSide.SELL:
-                self._retest_delta_acc -= trade.size
-            elif agg == AggressorSide.BUY:
-                self._retest_delta_acc += trade.size
-
-        elif self.state == EngineState.LVN_ALERT_SHORT:
-            self._retest_extreme = (
-                trade.price
-                if self._retest_extreme is None
-                else max(self._retest_extreme, trade.price)
-            )
-            agg = self._tick_tracker.last_aggressor
-            if (
-                big_trade is not None
-                and big_trade.aggressor == AggressorSide.SELL
-                and self._retest_delta_acc > 0
-            ):
-                self._retest_big_trade = big_trade
-                self._retest_counter_flow_seen = True
-            if agg == AggressorSide.BUY:
-                self._retest_delta_acc += trade.size
-            elif agg == AggressorSide.SELL:
-                self._retest_delta_acc -= trade.size
+            self._record_lvn_retest_trade(alert_side, trade, big_trade)
 
         return events
 
@@ -656,123 +777,20 @@ class SymbolAuctionEngine:
                 self._arm_cleared_lvns(side, bar.low, bar.high, armed_at=None)
                 self._last_imbalance_price = bar.close
 
-        if self.state == EngineState.LVN_ALERT_LONG and self.active_lvn is not None:
-            self._retest_extreme = (
-                bar.low if self._retest_extreme is None else min(self._retest_extreme, bar.low)
+        if (
+            self.state in (EngineState.LVN_ALERT_LONG, EngineState.LVN_ALERT_SHORT)
+            and self.active_lvn is not None
+        ):
+            alert_side = (
+                TradeSide.LONG
+                if self.state == EngineState.LVN_ALERT_LONG
+                else TradeSide.SHORT
             )
-            if self.orderflow_mode == OrderflowMode.BAR_PROXY:
-                if (
-                    bar_big_trade is not None
-                    and bar_big_trade.aggressor == AggressorSide.BUY
-                    and self._retest_delta_acc < 0
-                ):
-                    self._retest_big_trade = bar_big_trade
-                    self._retest_counter_flow_seen = True
-                self._retest_delta_acc += bar_delta
-
-            # If bar closed decisively below the LVN, absorption failed; reset retest evidence.
-            if bar.close < self.active_lvn:
-                self._retest_big_trade = None
-                self._retest_counter_flow_seen = False
-                self._retest_delta_acc = 0
-                self._retest_extreme = None
-                return events
-
-            if (
-                self._retest_counter_flow_seen
-                and self._retest_big_trade is not None
-                and self.current_cvd > 0
-                and is_full_body_confirmation(bar, TradeSide.LONG, self.active_lvn)
-            ):
-                stop_anchors = [self._retest_big_trade.price, self.active_lvn]
-                if self._retest_extreme is not None:
-                    stop_anchors.append(self._retest_extreme)
-                stop_price = _safe_step_down(
-                    round_to_tick(min(stop_anchors), "down"), 1
-                )
-                is_ext, target_poc = self._is_trend_extension(TradeSide.LONG, bar.close)
-                retest_swing = (
-                    max(self.impulse_extreme, bar.high)
-                    if self.impulse_extreme is not None
-                    else bar.high
-                )
-                events.append(
-                    SignalEvent(
-                        timestamp=bar.timestamp,
-                        symbol=self.symbol,
-                        event_type=SignalEventType.ENTRY_TRIGGER,
-                        side=TradeSide.LONG,
-                        price=bar.close,
-                        orderflow_mode=self.orderflow_mode,
-                        stop_price=stop_price,
-                        target_poc=target_poc,
-                        retest_extreme=retest_swing,
-                        lvn_price=self.active_lvn,
-                        is_trend_extension=is_ext,
-                        cvd=self.current_cvd,
-                        reason="absorption_big_trade_full_body_long",
-                    )
-                )
-                # Consume big trade so subsequent bars cannot re-fire without fresh confirmation.
-                self._retest_big_trade = None
-            return events
-
-        if self.state == EngineState.LVN_ALERT_SHORT and self.active_lvn is not None:
-            self._retest_extreme = (
-                bar.high if self._retest_extreme is None else max(self._retest_extreme, bar.high)
+            entry_event = self._evaluate_lvn_retest_1m_bar(
+                alert_side, bar, bar_big_trade, bar_delta
             )
-            if self.orderflow_mode == OrderflowMode.BAR_PROXY:
-                if (
-                    bar_big_trade is not None
-                    and bar_big_trade.aggressor == AggressorSide.SELL
-                    and self._retest_delta_acc > 0
-                ):
-                    self._retest_big_trade = bar_big_trade
-                    self._retest_counter_flow_seen = True
-                self._retest_delta_acc += bar_delta
-
-            if bar.close > self.active_lvn:
-                self._retest_big_trade = None
-                self._retest_counter_flow_seen = False
-                self._retest_delta_acc = 0
-                self._retest_extreme = None
-                return events
-
-            if (
-                self._retest_counter_flow_seen
-                and self._retest_big_trade is not None
-                and self.current_cvd < 0
-                and is_full_body_confirmation(bar, TradeSide.SHORT, self.active_lvn)
-            ):
-                stop_anchors = [self._retest_big_trade.price, self.active_lvn]
-                if self._retest_extreme is not None:
-                    stop_anchors.append(self._retest_extreme)
-                stop_price = step_ticks(round_to_tick(max(stop_anchors), "up"), 1)
-                is_ext, target_poc = self._is_trend_extension(TradeSide.SHORT, bar.close)
-                retest_swing = (
-                    min(self.impulse_extreme, bar.low)
-                    if self.impulse_extreme is not None
-                    else bar.low
-                )
-                events.append(
-                    SignalEvent(
-                        timestamp=bar.timestamp,
-                        symbol=self.symbol,
-                        event_type=SignalEventType.ENTRY_TRIGGER,
-                        side=TradeSide.SHORT,
-                        price=bar.close,
-                        orderflow_mode=self.orderflow_mode,
-                        stop_price=stop_price,
-                        target_poc=target_poc,
-                        retest_extreme=retest_swing,
-                        lvn_price=self.active_lvn,
-                        is_trend_extension=is_ext,
-                        cvd=self.current_cvd,
-                        reason="absorption_big_trade_full_body_short",
-                    )
-                )
-                self._retest_big_trade = None
-            return events
+            if entry_event is not None:
+                events.append(entry_event)
 
         return events
 
@@ -791,86 +809,19 @@ class SymbolAuctionEngine:
         if self.state == EngineState.BALANCED:
             cvd = self.current_cvd
             if bar.close > self.prior_profile.vah and cvd > 0:
-                self.state = EngineState.IMBALANCE_LONG
-                self._impulse_start_ts = bar.timestamp
-                self.impulse_origin = min(bar.low, self.prior_profile.vah)
-                self.impulse_extreme = bar.high
-                self._recompute_impulse_lvns()
-                self._armed_lvns.clear()
-                self._last_imbalance_price = bar.close
-                self._arm_cleared_lvns(TradeSide.LONG, bar.close, bar.close, armed_at=None)
-                is_ext, target_poc = self._is_trend_extension(TradeSide.LONG, bar.close)
-                events.append(
-                    SignalEvent(
-                        timestamp=bar.timestamp,
-                        symbol=self.symbol,
-                        event_type=SignalEventType.OUT_OF_BALANCE,
-                        side=TradeSide.LONG,
-                        price=bar.close,
-                        orderflow_mode=self.orderflow_mode,
-                        target_poc=target_poc,
-                        is_trend_extension=is_ext,
-                        cvd=cvd,
-                        reason="5m_close_above_vah_with_positive_cvd",
-                    )
-                )
+                events.append(self._enter_imbalance(TradeSide.LONG, bar, cvd))
             elif (
                 bar.close < self.prior_profile.val
                 and cvd < 0
                 and self.allow_short
                 and self.can_day_trade
             ):
-                self.state = EngineState.IMBALANCE_SHORT
-                self._impulse_start_ts = bar.timestamp
-                self.impulse_origin = max(bar.high, self.prior_profile.val)
-                self.impulse_extreme = bar.low
-                self._recompute_impulse_lvns()
-                self._armed_lvns.clear()
-                self._last_imbalance_price = bar.close
-                self._arm_cleared_lvns(TradeSide.SHORT, bar.close, bar.close, armed_at=None)
-                is_ext, target_poc = self._is_trend_extension(TradeSide.SHORT, bar.close)
-                events.append(
-                    SignalEvent(
-                        timestamp=bar.timestamp,
-                        symbol=self.symbol,
-                        event_type=SignalEventType.OUT_OF_BALANCE,
-                        side=TradeSide.SHORT,
-                        price=bar.close,
-                        orderflow_mode=self.orderflow_mode,
-                        target_poc=target_poc,
-                        is_trend_extension=is_ext,
-                        cvd=cvd,
-                        reason="5m_close_below_val_with_negative_cvd",
-                    )
-                )
+                events.append(self._enter_imbalance(TradeSide.SHORT, bar, cvd))
             return events
 
         if self.state in (EngineState.IMBALANCE_LONG, EngineState.LVN_ALERT_LONG):
-            if bar.close < self.prior_profile.val:
-                self._reset_to_balanced()
-                return events
-            self.impulse_extreme = (
-                bar.high if self.impulse_extreme is None else max(self.impulse_extreme, bar.high)
-            )
-            self._recompute_impulse_lvns()
-            if self.state == EngineState.IMBALANCE_LONG:
-                active_set = set(self.active_lvns)
-                self._armed_lvns = {k: v for k, v in self._armed_lvns.items() if k in active_set}
-                self._arm_cleared_lvns(TradeSide.LONG, bar.close, bar.close, armed_at=None)
-            return events
-
-        if self.state in (EngineState.IMBALANCE_SHORT, EngineState.LVN_ALERT_SHORT):
-            if bar.close > self.prior_profile.vah:
-                self._reset_to_balanced()
-                return events
-            self.impulse_extreme = (
-                bar.low if self.impulse_extreme is None else min(self.impulse_extreme, bar.low)
-            )
-            self._recompute_impulse_lvns()
-            if self.state == EngineState.IMBALANCE_SHORT:
-                active_set = set(self.active_lvns)
-                self._armed_lvns = {k: v for k, v in self._armed_lvns.items() if k in active_set}
-                self._arm_cleared_lvns(TradeSide.SHORT, bar.close, bar.close, armed_at=None)
-            return events
+            self._update_imbalance_5m_bar(TradeSide.LONG, bar)
+        elif self.state in (EngineState.IMBALANCE_SHORT, EngineState.LVN_ALERT_SHORT):
+            self._update_imbalance_5m_bar(TradeSide.SHORT, bar)
 
         return events

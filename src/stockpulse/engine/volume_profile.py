@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from datetime import date
 from decimal import Decimal
 
 import numpy as np
@@ -11,6 +12,7 @@ from stockpulse.market.models import SESSION_MARKER_SERIAL, CandleBar, TradePrin
 from stockpulse.market.ticks import round_to_tick, step_ticks
 
 _VALUE_AREA_RATIO = Decimal("0.70")
+PRIOR_POC_LOOKBACK_DAYS = 5
 
 
 class VolumeProfile(BaseModel):
@@ -167,3 +169,26 @@ def find_impulse_lvns(
         if is_local_min and v <= q1:
             lvns.append(inner_prices[i])
     return lvns
+
+
+def compute_untouched_prior_pocs(
+    bars_by_day: Mapping[date, Sequence[CandleBar]],
+    ordered_days: Sequence[date],
+) -> list[Decimal]:
+    """Return sorted prior-session POCs untouched by subsequent sessions in ``ordered_days``.
+
+    ``ordered_days`` must list strictly prior completed trading dates in chronological order
+    (typically the trailing ``PRIOR_POC_LOOKBACK_DAYS`` = 5 XTAI sessions, one trading week).
+    """
+    untouched: set[Decimal] = set()
+    for day in ordered_days:
+        day_bars = bars_by_day.get(day, ())
+        if not day_bars:
+            continue
+        day_low = min(b.low for b in day_bars)
+        day_high = max(b.high for b in day_bars)
+        untouched = {p for p in untouched if not (day_low <= p <= day_high)}
+        day_vp = build_volume_profile_from_bars(day_bars)
+        if day_vp is not None:
+            untouched.add(day_vp.poc)
+    return sorted(untouched)

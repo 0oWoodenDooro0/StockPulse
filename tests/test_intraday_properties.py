@@ -7,13 +7,22 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
 
+from stockpulse.engine.lifecycle import (
+    apply_intraday_position_event,
+)
 from stockpulse.engine.state_machine import (
     ActivePositionPlan,
     EngineState,
+    SignalEvent,
     SignalEventType,
     SymbolAuctionEngine,
 )
-from stockpulse.engine.volume_profile import VolumeProfile
+from stockpulse.engine.volume_profile import (
+    PRIOR_POC_LOOKBACK_DAYS,
+    VolumeProfile,
+    build_volume_profile_from_bars,
+    compute_untouched_prior_pocs,
+)
 from stockpulse.market.calendar import TAIPEI_TZ
 from stockpulse.market.models import CandleBar, OrderflowMode, TradePrint, TradeSide
 from stockpulse.market.ticks import is_valid_tick, round_to_tick, step_ticks
@@ -627,3 +636,343 @@ def test_prop_intraday_lvn_clearance_before_retest_and_exact_touch_liveness(
         )
         assert [e.event_type for e in retest_ev] == [SignalEventType.LVN_ALERT]
         assert retest_ev[0].lvn_price == p_mid
+
+
+@settings(max_examples=120, deadline=None)
+@given(
+    day_specs=st.lists(
+        st.tuples(
+            st.integers(min_value=50, max_value=90),
+            st.integers(min_value=0, max_value=4),
+            st.integers(min_value=0, max_value=4),
+        ),
+        min_size=1,
+        max_size=8,
+    )
+)
+def test_prop_untouched_prior_pocs_zero_lookahead_and_touch_elimination(
+    day_specs: list[tuple[int, int, int]],
+) -> None:
+    """compute_untouched_prior_pocs is window-bounded, zero-lookahead, and drops touched POCs."""
+    base_day = date(2026, 1, 2)
+    all_days = [base_day + timedelta(days=i) for i in range(len(day_specs))]
+    bars_by_day: dict[date, list[CandleBar]] = {}
+    day_ranges: dict[date, tuple[Decimal, Decimal]] = {}
+    day_pocs: dict[date, Decimal] = {}
+
+    for d, (center, lo_off, hi_off) in zip(all_days, day_specs, strict=True):
+        c = Decimal(center)
+        lo = Decimal(center - lo_off)
+        hi = Decimal(center + hi_off)
+        ts0 = datetime(d.year, d.month, d.day, 9, 0, tzinfo=TAIPEI_TZ)
+        bars = [
+            CandleBar(
+                symbol="2303",
+                timestamp=ts0,
+                timeframe_minutes=5,
+                open=lo,
+                high=hi,
+                low=lo,
+                close=c,
+                volume=100,
+            ),
+            CandleBar(
+                symbol="2303",
+                timestamp=ts0 + timedelta(minutes=5),
+                timeframe_minutes=5,
+                open=c,
+                high=c,
+                low=c,
+                close=c,
+                volume=500,
+            ),
+        ]
+        bars_by_day[d] = bars
+        day_ranges[d] = (lo, hi)
+        vp = build_volume_profile_from_bars(bars)
+        assert vp is not None
+        day_pocs[d] = vp.poc
+
+    window = all_days[-PRIOR_POC_LOOKBACK_DAYS:]
+    result = compute_untouched_prior_pocs(bars_by_day, window)
+
+    # Zero look-ahead: adding a future day outside `window` changes nothing.
+    future_day = all_days[-1] + timedelta(days=1)
+    extended = {
+        **bars_by_day,
+        future_day: [
+            CandleBar(
+                symbol="2303",
+                timestamp=datetime(
+                    future_day.year, future_day.month, future_day.day, 9, 0, tzinfo=TAIPEI_TZ
+                ),
+                timeframe_minutes=5,
+                open=Decimal("10"),
+                high=Decimal("200"),
+                low=Decimal("10"),
+                close=Decimal("100"),
+                volume=99999,
+            )
+        ],
+    }
+    assert compute_untouched_prior_pocs(extended, window) == result
+
+    # Sorted, deduplicated, final day's POC always included.
+    assert result == sorted(set(result))
+    assert day_pocs[window[-1]] in result
+
+    # Every returned POC must match some day in `window` and remain untouched by all later days.
+    for poc in result:
+        matching_indices = [i for i, d in enumerate(window) if day_pocs[d] == poc]
+        assert matching_indices
+        latest_idx = matching_indices[-1]
+        for later_day in window[latest_idx + 1 :]:
+            lo, hi = day_ranges[later_day]
+            assert not (lo <= poc <= hi)
+
+
+@settings(max_examples=120, deadline=None)
+@given(
+    stop_ticks=st.integers(min_value=2, max_value=8),
+    target_ticks=st.integers(min_value=3, max_value=12),
+    retest_ticks=st.integers(min_value=1, max_value=6),
+    step_deltas=st.lists(
+        st.tuples(
+            st.integers(min_value=-10, max_value=14),
+            st.integers(min_value=0, max_value=5),
+            st.integers(min_value=0, max_value=5),
+        ),
+        min_size=1,
+        max_size=10,
+    ),
+    is_extension=st.booleans(),
+)
+def test_prop_symbol_auction_engine_long_short_mirror_symmetry(
+    stop_ticks: int,
+    target_ticks: int,
+    retest_ticks: int,
+    step_deltas: list[tuple[int, int, int]],
+    is_extension: bool,
+) -> None:
+    """Consolidated LONG/SHORT paths produce exact mirrored events in a uniform tick band."""
+    # Pivot 75.0 stays strictly inside the [50, 100) constant 0.1 tick band for all offsets.
+    pivot = Decimal("75.0")
+    tick = Decimal("0.1")
+
+    def mirror(price: Decimal) -> Decimal:
+        return (Decimal("2") * pivot - price).quantize(tick)
+
+    long_entry = pivot + Decimal("2.0")
+    short_entry = mirror(long_entry)
+    long_stop = long_entry - tick * stop_ticks
+    short_stop = mirror(long_stop)
+    long_target = None if is_extension else (long_entry + tick * target_ticks)
+    short_target = None if long_target is None else mirror(long_target)
+    long_retest = long_entry + tick * retest_ticks
+    short_retest = mirror(long_retest)
+    long_be = long_entry + tick * 2
+    short_be = mirror(long_be)
+
+    long_prior = VolumeProfile(
+        poc=pivot,
+        vah=pivot + tick * 5,
+        val=pivot - tick * 5,
+        total_volume=1000,
+        bins={pivot - tick * 5: 250, pivot: 500, pivot + tick * 5: 250},
+    )
+    short_prior = VolumeProfile(
+        poc=mirror(long_prior.poc),
+        vah=mirror(long_prior.val),
+        val=mirror(long_prior.vah),
+        total_volume=1000,
+        bins={mirror(k): v for k, v in long_prior.bins.items()},
+    )
+
+    eng_long = SymbolAuctionEngine(
+        "2303",
+        long_prior,
+        prior_pocs=[pivot] if long_target is None else [pivot, long_target],
+        orderflow_mode=OrderflowMode.BAR_PROXY,
+    )
+    eng_short = SymbolAuctionEngine(
+        "2303",
+        short_prior,
+        prior_pocs=[pivot] if short_target is None else [short_target, pivot],
+        orderflow_mode=OrderflowMode.BAR_PROXY,
+    )
+    eng_long.confirm_position_opened(
+        ActivePositionPlan(
+            side=TradeSide.LONG,
+            entry_price=long_entry,
+            stop_price=long_stop,
+            initial_stop_price=long_stop,
+            retest_extreme=long_retest,
+            target_poc=long_target,
+            is_trend_extension=is_extension,
+            cost_adjusted_be=long_be,
+        )
+    )
+    eng_short.confirm_position_opened(
+        ActivePositionPlan(
+            side=TradeSide.SHORT,
+            entry_price=short_entry,
+            stop_price=short_stop,
+            initial_stop_price=short_stop,
+            retest_extreme=short_retest,
+            target_poc=short_target,
+            is_trend_extension=is_extension,
+            cost_adjusted_be=short_be,
+        )
+    )
+
+    base_ts = datetime(2026, 12, 31, 9, 20, tzinfo=TAIPEI_TZ)
+    for idx, (open_off, fav_off, adv_off) in enumerate(step_deltas):
+        ts = base_ts + timedelta(minutes=idx)
+        l_open = long_entry + tick * open_off
+        l_high = l_open + tick * fav_off
+        l_low = l_open - tick * adv_off
+        l_bar = CandleBar(
+            symbol="2303",
+            timestamp=ts,
+            timeframe_minutes=1,
+            open=l_open,
+            high=l_high,
+            low=l_low,
+            close=l_open,
+            volume=100,
+        )
+        s_bar = CandleBar(
+            symbol="2303",
+            timestamp=ts,
+            timeframe_minutes=1,
+            open=mirror(l_open),
+            high=mirror(l_low),
+            low=mirror(l_high),
+            close=mirror(l_open),
+            volume=100,
+        )
+        l_events = eng_long.on_1m_bar(l_bar)
+        s_events = eng_short.on_1m_bar(s_bar)
+        assert [e.event_type for e in l_events] == [e.event_type for e in s_events]
+        for le, se in zip(l_events, s_events, strict=True):
+            assert se.price == mirror(le.price)
+            if le.stop_price is not None:
+                assert se.stop_price == mirror(le.stop_price)
+        if eng_long.position is None:
+            assert eng_short.position is None
+            break
+        assert eng_short.position is not None
+        assert eng_short.position.stop_price == mirror(eng_long.position.stop_price)
+        assert eng_short.position.moved_to_be == eng_long.position.moved_to_be
+
+
+@settings(max_examples=100, deadline=None)
+@given(
+    side=st.sampled_from([TradeSide.LONG, TradeSide.SHORT]),
+    raw_entry=st.integers(min_value=20, max_value=80),
+    stop_ticks=st.integers(min_value=1, max_value=10),
+    exit_offset_ticks=st.integers(min_value=-10, max_value=15),
+    exit_type=st.sampled_from(
+        [
+            SignalEventType.STOP_LOSS,
+            SignalEventType.TAKE_PROFIT_POC,
+            SignalEventType.TRAILING_STOP,
+            SignalEventType.EOD_FLATTEN,
+        ]
+    ),
+)
+def test_prop_shared_intraday_lifecycle_live_and_backtest_parity(
+    side: TradeSide,
+    raw_entry: int,
+    stop_ticks: int,
+    exit_offset_ticks: int,
+    exit_type: SignalEventType,
+) -> None:
+    """apply_intraday_position_event produces identical PnL and risk state for LIVE & BACKTEST."""
+    from stockpulse.config import AppSettings, StrategyMode
+
+    entry = round_to_tick(Decimal(raw_entry), "nearest")
+    stop = step_ticks(entry, -stop_ticks if side is TradeSide.LONG else stop_ticks)
+    exit_px = step_ticks(entry, exit_offset_ticks)
+    if stop <= Decimal("0") or exit_px <= Decimal("0"):
+        return
+
+    day = date(2026, 12, 30)
+    t0 = datetime(2026, 12, 30, 9, 30, tzinfo=TAIPEI_TZ)
+    t1 = datetime(2026, 12, 30, 10, 0, tzinfo=TAIPEI_TZ)
+    prior = VolumeProfile(
+        poc=entry,
+        vah=step_ticks(entry, 2),
+        val=max(Decimal("0.01"), step_ticks(entry, -2)),
+        total_volume=1000,
+        bins={entry: 1000},
+    )
+    app_settings = AppSettings(
+        strategy_mode=StrategyMode.INTRADAY,
+        account_equity=Decimal("1000000"),
+        allow_odd_lot=False,
+    )
+
+    results = {}
+    for mode in ("LIVE", "BACKTEST"):
+        eng = SymbolAuctionEngine("2303", prior)
+        risk = IntradayRiskEngine(Decimal("1000000"), day)
+        entry_ev = SignalEvent(
+            timestamp=t0,
+            symbol="2303",
+            event_type=SignalEventType.ENTRY_TRIGGER,
+            side=side,
+            price=entry,
+            orderflow_mode=OrderflowMode.BAR_PROXY,
+            stop_price=stop,
+        )
+        s1 = apply_intraday_position_event(
+            entry_ev,
+            open_trade=None,
+            engine=eng,
+            risk_engine=risk,
+            board_lot=BOARD_LOT_SHARES,
+            settings=app_settings,
+            mode=mode,
+            trade_date=day,
+        )
+        if not s1.opened:
+            assert s1.open_trade is None
+            assert eng.position is None
+            assert risk.open_risk_total == Decimal("0")
+            results[mode] = (None, risk.state.realized_pnl)
+            continue
+
+        assert s1.open_trade is not None
+        assert eng.position is not None
+        assert risk.open_risk_total == s1.open_trade.max_loss
+
+        exit_ev = SignalEvent(
+            timestamp=t1,
+            symbol="2303",
+            event_type=exit_type,
+            side=side,
+            price=exit_px,
+            orderflow_mode=OrderflowMode.BAR_PROXY,
+            stop_price=stop,
+        )
+        s2 = apply_intraday_position_event(
+            exit_ev,
+            open_trade=s1.open_trade,
+            engine=eng,
+            risk_engine=risk,
+            board_lot=BOARD_LOT_SHARES,
+            settings=app_settings,
+            mode=mode,
+            trade_date=day,
+        )
+        assert s2.open_trade is None
+        assert s2.closed_trade is not None
+        assert s2.closed_trade.mode == mode
+        assert eng.position is None
+        assert risk.open_risk_total == Decimal("0")
+        assert risk.open_notional_total == Decimal("0")
+        assert risk.state.realized_pnl == s2.closed_trade.net_pnl
+        results[mode] = (s2.closed_trade.net_pnl, risk.state.realized_pnl)
+
+    assert results["LIVE"] == results["BACKTEST"]
