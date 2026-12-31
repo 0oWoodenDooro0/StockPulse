@@ -26,6 +26,7 @@ dev = [
     "pytest>=8.3.4",
     "pytest-asyncio>=0.25.0",
     "ruff>=0.9.0",
+    "ty>=1.5.0",
 ]
 
 [project.scripts]
@@ -48,3 +49,6 @@ src = ["src", "tests"]
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM", "PGH", "RUF100"]
 ignore = ["B008"]
+
+[tool.ty.terminal]
+error-on-warning = true

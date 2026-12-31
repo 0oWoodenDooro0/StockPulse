@@ -18,7 +18,7 @@ Read [`GLOSSARY.md`](GLOSSARY.md) and [`docs/adr/`](docs/adr/) before modifying 
 
 - Install / sync dev environment: `uv sync`
 - Targeted tests: `uv run pytest tests/test_risk_and_journal.py`
-- Full verification: `uv run ruff check src tests && uv run pytest`
+- Full verification: `uv run ruff check src tests && uv run ty check src tests && uv run pytest`
 - CLI entrypoint: `uv run stockcli --help`
 
 ## Agent skills

@@ -4,6 +4,7 @@ import logging
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -78,8 +79,8 @@ class _FakeSwingRestClient:
         return [b for b in source if start <= b.timestamp.astimezone(TAIPEI_TZ).date() <= end]
 
 
-def _make_swing_settings(tmp_path: Path, **overrides: object) -> AppSettings:
-    defaults: dict[str, object] = {
+def _make_swing_settings(tmp_path: Path, **overrides: Any) -> AppSettings:
+    defaults: dict[str, Any] = {
         "strategy_mode": StrategyMode.SWING,
         "account_equity": Decimal("100000"),
         "allow_odd_lot": True,

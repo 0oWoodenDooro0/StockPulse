@@ -383,7 +383,6 @@ class CashSwingSystemStateMachine(RuleBasedStateMachine):
             entry_date=self.current_date,
             cost_basis=decision.cost_basis,
             risk_amount=decision.estimated_max_loss,
-            cost_adjusted_be=decision.cost_adjusted_be,
         )
         self.risk.register_open_position(pos)
         self.engines[symbol].confirm_position_opened(

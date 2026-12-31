@@ -418,14 +418,14 @@ class FugleStreamClient:
             )
         return normalized
 
-    def parse_trade_message(self, message: dict | str) -> TradePrint | None:
+    def parse_trade_message(self, message: dict[str, Any] | str | bytes) -> TradePrint | None:
         """Parse one WebSocket frame into a valid :class:`TradePrint` (or ``None``)."""
         trades = self._iter_trades(message)
         return trades[0] if trades else None
 
-    def _iter_trades(self, message: dict | str) -> list[TradePrint]:
+    def _iter_trades(self, message: dict[str, Any] | str | bytes) -> list[TradePrint]:
         """Parse one frame into every valid trade it carries (skips control events)."""
-        if isinstance(message, str):
+        if isinstance(message, (str, bytes)):
             message = json.loads(message)
         if not isinstance(message, dict):
             return []

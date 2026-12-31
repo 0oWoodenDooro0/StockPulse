@@ -63,6 +63,11 @@ class SessionSummary:
     completed_session: bool = False
 
 
+async def _as_coroutine[T](awaitable: Awaitable[T]) -> T:
+    """Wrap an arbitrary ``Awaitable`` into a coroutine for ``asyncio.create_task``."""
+    return await awaitable
+
+
 async def _cancel_task(task: asyncio.Task[object] | None) -> None:
     if task is None:
         return
@@ -90,7 +95,7 @@ async def _sleep_interruptible(
         await sleep(seconds)
         return False
 
-    sleep_task = asyncio.create_task(sleep(seconds))
+    sleep_task = asyncio.create_task(_as_coroutine(sleep(seconds)))
     stop_task = asyncio.create_task(stop_event.wait())
     try:
         done, _ = await asyncio.wait(
@@ -388,8 +393,8 @@ async def run_trading_session(
                 wait_seconds = max(0.0, (next_deadline - now).total_seconds())
 
                 if next_trade_task is None:
-                    next_trade_task = asyncio.create_task(aiter.__anext__())
-                deadline_task = asyncio.create_task(sleep(wait_seconds))
+                    next_trade_task = asyncio.create_task(_as_coroutine(aiter.__anext__()))
+                deadline_task = asyncio.create_task(_as_coroutine(sleep(wait_seconds)))
                 stop_task = (
                     asyncio.create_task(stop_event.wait()) if stop_event is not None else None
                 )

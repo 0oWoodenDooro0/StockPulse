@@ -17,8 +17,9 @@ if [ -n "$blocked" ]; then
   exit 1
 fi
 
-# 2. Run ruff lint when Python files or pyproject.toml are staged.
+# 2. Run ruff lint and ty type check when Python files or pyproject.toml are staged.
 if printf '%s\n' "$staged" | grep -qE '^(src|tests)/.*\.py$|^pyproject\.toml$'; then
-  echo "==> Running pre-commit guardrail: uv run ruff check src tests..."
+  echo "==> Running pre-commit guardrail: uv run ruff check src tests && uv run ty check src tests..."
   uv run ruff check src tests
+  uv run ty check src tests
 fi

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import re
 import subprocess
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import pytest
 from hypothesis import given, settings
@@ -165,8 +167,9 @@ class TestAppSettings:
         ],
     )
     def test_settings_rejects_out_of_bounds(self, field: str, value: object) -> None:
+        kwargs: dict[str, Any] = {field: value}
         with pytest.raises(ValidationError):
-            AppSettings(_env_file=None, **{field: value})
+            AppSettings(_env_file=None, **kwargs)
 
 
 class TestTaiwanTicks:
@@ -387,19 +390,39 @@ class TestDomainModels:
         assert meta.can_day_trade is True
 
 
+_TYPE_IGNORE_COMMENT_RE = re.compile(r"#\s*(?:type|ty):\s*ignore\b")
+
+
 def test_no_type_ignore_suppressions_in_src_or_tests() -> None:
-    """Prevent agents/PRs from silencing typing issues with `# type: ignore` comments."""
-    import re
+    """Prevent agents/PRs from silencing typing issues with type/ty ignore comments."""
     import tokenize
 
     repo_root = Path(__file__).resolve().parent.parent
-    pattern = re.compile(r"#\s*type:\s*ignore\b")
     offenders: list[str] = []
     for folder in ("src", "tests"):
         for py_file in sorted((repo_root / folder).rglob("*.py")):
             with py_file.open("rb") as fh:
                 for tok in tokenize.tokenize(fh.readline):
-                    if tok.type == tokenize.COMMENT and pattern.search(tok.string):
+                    if tok.type == tokenize.COMMENT and _TYPE_IGNORE_COMMENT_RE.search(tok.string):
                         rel = py_file.relative_to(repo_root)
                         offenders.append(f"{rel}:{tok.start[0]}: {tok.string}")
     assert offenders == [], f"Unexpected type-ignore comments found: {offenders}"
+
+
+@pytest.mark.parametrize(
+    ("comment", "should_match"),
+    [
+        ("# type: ignore", True),
+        ("# type: ignore[arg-type]", True),
+        ("#type:ignore", True),
+        ("# ty: ignore", True),
+        ("# ty: ignore[invalid-argument-type]", True),
+        ("#ty:ignore", True),
+        ("# type annotation note", False),
+        ("# ty check runs in CI", False),
+    ],
+)
+def test_type_ignore_guardrail_pattern_matches_type_and_ty(
+    comment: str, should_match: bool
+) -> None:
+    assert bool(_TYPE_IGNORE_COMMENT_RE.search(comment)) is should_match

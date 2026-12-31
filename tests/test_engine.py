@@ -583,6 +583,7 @@ class TestSymbolAuctionEngine:
         # Structural stop sits 1 tick above max(big_trade, active_lvn, retest_extreme) = 102.5
         assert entries[0].stop_price == step_ticks(Decimal("102.5"), 1)
         assert entries[0].stop_price == Decimal("103.0")
+        assert entries[0].stop_price is not None
         assert is_valid_tick(entries[0].stop_price)
         assert entries[0].target_poc == Decimal("99.0")
 
@@ -621,6 +622,8 @@ class TestSymbolAuctionEngine:
         assert len(entries) == 1
         assert entries[0].price == Decimal("105.0")
         assert entries[0].stop_price == Decimal("102.5")
+        assert entries[0].stop_price is not None
+        assert entries[0].lvn_price is not None
         assert entries[0].stop_price < entries[0].lvn_price
 
     def test_incomplete_trigger_does_not_fire_without_absorption_or_big_trade(self) -> None:
