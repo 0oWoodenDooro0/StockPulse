@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from collections.abc import Mapping, Sequence
@@ -436,3 +437,7 @@ class DiscordNotifier:
                 redacted,
             )
             return False
+
+    async def send_payload_async(self, payload: dict[str, Any], *, dry_run: bool = False) -> bool:
+        """Awaitable ``send_payload`` that keeps blocking webhook I/O off the event loop."""
+        return await asyncio.to_thread(self.send_payload, payload, dry_run=dry_run)

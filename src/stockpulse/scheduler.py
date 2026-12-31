@@ -10,7 +10,6 @@ from datetime import date, datetime
 from decimal import Decimal
 
 from stockpulse.config import AppSettings
-from stockpulse.engine.lifecycle import OpenIntradayTrade
 from stockpulse.engine.state_machine import SignalEvent
 from stockpulse.journal.store import IntradayJournal
 from stockpulse.market.calendar import TAIPEI_TZ, SessionWindow, TWSessionCalendar
@@ -18,6 +17,7 @@ from stockpulse.market.fugle import LocalBarAggregator
 from stockpulse.notify.discord import DiscordNotifier
 from stockpulse.risk.engine import DailySessionRiskState, IntradayRiskEngine
 from stockpulse.runner import (
+    _LiveSessionContext,
     _process_live_events,
     _process_live_trade_step,
     _RestClientProtocol,
@@ -223,7 +223,7 @@ async def run_trading_session(
             "status=DEGRADED supervisor_bootstrap trade_date=%s cause=no_symbols_bootstrapped",
             window.trade_date.isoformat(),
         )
-        notifier.send_payload(
+        await notifier.send_payload_async(
             notifier.format_system_alert_embed(
                 "盤前初始化失敗",
                 "所有監控標的均無法完成前日價值區初始化，將於退避後自動重試。",
@@ -278,7 +278,7 @@ async def run_trading_session(
     degraded_symbols = [r.symbol for r in bootstrapped.rows if r.degraded_reason]
     resumed = _now_taipei(clock) >= window.market_open
 
-    notifier.send_payload(
+    await notifier.send_payload_async(
         notifier.format_session_start_embed(
             window.trade_date,
             bootstrapped.rows,
@@ -289,20 +289,30 @@ async def run_trading_session(
     )
 
     aggregator = LocalBarAggregator((1, 5))
-    open_trades: dict[str, OpenIntradayTrade] = {}
-    emitted_events: list[SignalEvent] = []
-    halted_notified = current_state.halted
+    ctx = _LiveSessionContext(
+        meta_by_symbol=meta_by_symbol,
+        engines=engines,
+        open_trades={},
+        emitted_events=[],
+        risk_engine=risk_engine,
+        journal=journal,
+        notifier=notifier,
+        settings=settings,
+        dry_run=dry_run,
+        aggressive_profit_roll=aggressive_profit_roll,
+        halted_notified=current_state.halted,
+    )
     eod_flattened = False
 
-    def enforce_eod_flatten(ts: datetime) -> None:
-        nonlocal halted_notified, eod_flattened
+    async def enforce_eod_flatten(ts: datetime) -> None:
+        nonlocal eod_flattened
         if eod_flattened:
             return
         flatten_events: list[SignalEvent] = []
         for sym, engine in engines.items():
             fallback_price = (
-                open_trades[sym].entry_price
-                if sym in open_trades
+                ctx.open_trades[sym].entry_price
+                if sym in ctx.open_trades
                 else meta_by_symbol[sym].reference_price
             )
             price = last_prices.get(sym, fallback_price)
@@ -310,20 +320,7 @@ async def run_trading_session(
             if ev is not None:
                 flatten_events.append(ev)
         if flatten_events:
-            halted_notified = _process_live_events(
-                flatten_events,
-                meta_by_symbol=meta_by_symbol,
-                engines=engines,
-                open_trades=open_trades,
-                emitted_events=emitted_events,
-                risk_engine=risk_engine,
-                journal=journal,
-                notifier=notifier,
-                settings=settings,
-                dry_run=dry_run,
-                aggressive_profit_roll=aggressive_profit_roll,
-                halted_notified=halted_notified,
-            )
+            await _process_live_events(flatten_events, ctx)
         eod_flattened = True
 
     active_symbols = list(engines)
@@ -337,7 +334,7 @@ async def run_trading_session(
 
         now = _now_taipei(clock)
         if not eod_flattened and now >= window.eod_flatten_at:
-            enforce_eod_flatten(now)
+            await enforce_eod_flatten(now)
 
         aiter = stream_client.stream_trades(active_symbols).__aiter__()
         next_trade_task: asyncio.Task[object] | None = None
@@ -352,7 +349,7 @@ async def run_trading_session(
 
                 now = _now_taipei(clock)
                 if not eod_flattened and now >= window.eod_flatten_at:
-                    enforce_eod_flatten(now)
+                    await enforce_eod_flatten(now)
                 if now >= window.session_end:
                     break
 
@@ -399,27 +396,13 @@ async def run_trading_session(
                     if trade.symbol not in engines:
                         continue
                     last_prices[trade.symbol] = trade.price
-                    halted_notified = _process_live_trade_step(
-                        trade,
-                        aggregator=aggregator,
-                        meta_by_symbol=meta_by_symbol,
-                        engines=engines,
-                        open_trades=open_trades,
-                        emitted_events=emitted_events,
-                        risk_engine=risk_engine,
-                        journal=journal,
-                        notifier=notifier,
-                        settings=settings,
-                        dry_run=dry_run,
-                        aggressive_profit_roll=aggressive_profit_roll,
-                        halted_notified=halted_notified,
-                    )
+                    await _process_live_trade_step(trade, aggregator=aggregator, ctx=ctx)
                     continue
 
                 # Deadline fired while waiting for next trade; enforce EOD flatten or close.
                 now = _now_taipei(clock)
                 if not eod_flattened and now >= window.eod_flatten_at:
-                    enforce_eod_flatten(now)
+                    await enforce_eod_flatten(now)
                 if now >= window.session_end:
                     break
         finally:
@@ -442,7 +425,7 @@ async def run_trading_session(
                 window.trade_date.isoformat(),
                 type(stream_error).__name__,
             )
-            notifier.send_payload(
+            await notifier.send_payload_async(
                 notifier.format_system_alert_embed(
                     "WebSocket 串流中斷",
                     "盤中即時成交串流連線中斷，將於退避後自動重新連線。",
@@ -460,7 +443,7 @@ async def run_trading_session(
                 "status=DEGRADED supervisor_stream trade_date=%s cause=premature_stream_eof",
                 window.trade_date.isoformat(),
             )
-            notifier.send_payload(
+            await notifier.send_payload_async(
                 notifier.format_system_alert_embed(
                     "WebSocket 串流提前結束",
                     "盤中即時成交串流於收盤前關閉，將於退避後自動重新連線。",
@@ -492,11 +475,11 @@ async def run_trading_session(
 
     completed_session = not stopped_early and _now_taipei(clock) >= window.market_close
     if completed_session:
-        enforce_eod_flatten(_now_taipei(clock))
+        await enforce_eod_flatten(_now_taipei(clock))
         day_trades = journal.list_trades(mode="LIVE", trade_date=window.trade_date)
         day_events = journal.list_signal_events(trade_date=window.trade_date)
         signal_counts = Counter(str(ev["event_type"]) for ev in day_events)
-        notifier.send_payload(
+        await notifier.send_payload_async(
             notifier.format_eod_summary_embed(
                 window.trade_date,
                 risk_state=current_state,
@@ -511,7 +494,7 @@ async def run_trading_session(
             trade_date=window.trade_date,
             bootstrapped_symbols=list(engines),
             degraded_symbols=degraded_symbols,
-            events=emitted_events,
+            events=ctx.emitted_events,
             trades_closed=current_state.trades_closed,
             net_pnl=current_state.realized_pnl,
             halted=current_state.halted,

@@ -11,7 +11,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from stockpulse.backtest import BacktestRunner
+from stockpulse.backtest import BacktestReport, BacktestRunner, DynamicBacktestReport
 from stockpulse.config import AppSettings, dedupe_tw_symbols, normalize_tw_symbol
 from stockpulse.journal import IntradayJournal
 from stockpulse.market.calendar import TAIPEI_TZ, TWSessionCalendar
@@ -79,6 +79,38 @@ def _resolve_auto_select(
     if auto_select is not None:
         return auto_select
     return settings.auto_select_symbols and not symbols
+
+
+def _build_backtest_summary_table(
+    title: str,
+    report: BacktestReport | DynamicBacktestReport,
+) -> Table:
+    """Render the shared 14-row metric table for single-symbol and dynamic reports."""
+    summary = report.summary
+    table = Table(title=title)
+    table.add_column("Metric", style="cyan")
+    table.add_column("Value", justify="right", style="bold")
+    table.add_row("Orderflow Mode", report.orderflow_mode.value)
+    table.add_row("Trading Days Evaluated", str(report.trading_days_evaluated))
+    table.add_row("Starting Equity", f"{report.starting_equity} TWD")
+    table.add_row("Ending Equity", f"{report.ending_equity} TWD")
+    table.add_row("Total Trades", str(summary.total_trades))
+    table.add_row("Win / Loss", f"{summary.winning_trades} / {summary.losing_trades}")
+    win_pct = (summary.win_rate * Decimal("100")).quantize(Decimal("0.01"))
+    table.add_row("Win Rate", f"{win_pct}%")
+    table.add_row("Gross PnL", f"{summary.gross_pnl} TWD")
+    table.add_row("Fees & Tax", f"{summary.total_fees_and_tax} TWD")
+    table.add_row("Net PnL", f"{summary.net_pnl} TWD")
+    profit_factor = (
+        f"{summary.profit_factor.quantize(Decimal('0.01'))}"
+        if summary.profit_factor is not None
+        else "N/A"
+    )
+    table.add_row("Profit Factor", profit_factor)
+    table.add_row("Expectancy", f"{summary.expectancy.quantize(Decimal('0.01'))} TWD")
+    table.add_row("Max Drawdown", f"{summary.max_drawdown} TWD")
+    table.add_row("Daily Halts", str(report.daily_halts))
+    return table
 
 
 @market_app.command("status")
@@ -555,62 +587,30 @@ def backtest(
                 end_date,
                 record_to_journal=record,
             )
-            table = Table(
-                title=(
+            console.print(
+                _build_backtest_summary_table(
                     f"Dynamic Intraday Backtest ({dyn_report.start_date} ~ "
-                    f"{dyn_report.end_date}, {len(dyn_report.candidate_symbols)} candidates)"
+                    f"{dyn_report.end_date}, {len(dyn_report.candidate_symbols)} candidates)",
+                    dyn_report,
                 )
             )
-            table.add_column("Metric", style="cyan")
-            table.add_column("Value", justify="right", style="bold")
-            table.add_row("Orderflow Mode", dyn_report.orderflow_mode.value)
-            table.add_row("Trading Days Evaluated", str(dyn_report.trading_days_evaluated))
-            table.add_row("Starting Equity", f"{dyn_report.starting_equity} TWD")
-            table.add_row("Ending Equity", f"{dyn_report.ending_equity} TWD")
-            table.add_row("Total Trades", str(dyn_report.summary.total_trades))
-            table.add_row(
-                "Win / Loss",
-                f"{dyn_report.summary.winning_trades} / {dyn_report.summary.losing_trades}",
+            console.print(
+                "Note: dynamic backtest evaluates historical days with current ticker "
+                "metadata (can_day_trade/board_lot) because Fugle Free Tier exposes no "
+                "historical ticker-metadata endpoint; day-trade eligibility may differ "
+                "from the live session."
             )
-            win_pct = (dyn_report.summary.win_rate * Decimal("100")).quantize(Decimal("0.01"))
-            table.add_row("Win Rate", f"{win_pct}%")
-            table.add_row("Gross PnL", f"{dyn_report.summary.gross_pnl} TWD")
-            table.add_row("Fees & Tax", f"{dyn_report.summary.total_fees_and_tax} TWD")
-            table.add_row("Net PnL", f"{dyn_report.summary.net_pnl} TWD")
-            table.add_row("Max Drawdown", f"{dyn_report.summary.max_drawdown} TWD")
-            table.add_row("Daily Halts", str(dyn_report.daily_halts))
-            console.print(table)
             return
 
         assert norm_symbol is not None
         report = runner.run(norm_symbol, start_date, end_date, record_to_journal=record)
 
-    table = Table(
-        title=f"Backtest Report: {report.symbol} ({report.start_date} ~ {report.end_date})"
+    console.print(
+        _build_backtest_summary_table(
+            f"Backtest Report: {norm_symbol} ({report.start_date} ~ {report.end_date})",
+            report,
+        )
     )
-    table.add_column("Metric", style="cyan")
-    table.add_column("Value", justify="right", style="bold")
-    table.add_row("Orderflow Mode", report.orderflow_mode.value)
-    table.add_row("Trading Days Evaluated", str(report.trading_days_evaluated))
-    table.add_row("Starting Equity", f"{report.starting_equity} TWD")
-    table.add_row("Ending Equity", f"{report.ending_equity} TWD")
-    table.add_row("Total Trades", str(report.summary.total_trades))
-    table.add_row("Win / Loss", f"{report.summary.winning_trades} / {report.summary.losing_trades}")
-    win_pct = (report.summary.win_rate * Decimal("100")).quantize(Decimal("0.01"))
-    table.add_row("Win Rate", f"{win_pct}%")
-    table.add_row("Gross PnL", f"{report.summary.gross_pnl} TWD")
-    table.add_row("Fees & Tax", f"{report.summary.total_fees_and_tax} TWD")
-    table.add_row("Net PnL", f"{report.summary.net_pnl} TWD")
-    pf = (
-        f"{report.summary.profit_factor.quantize(Decimal('0.01'))}"
-        if report.summary.profit_factor is not None
-        else "N/A"
-    )
-    table.add_row("Profit Factor", pf)
-    table.add_row("Expectancy", f"{report.summary.expectancy.quantize(Decimal('0.01'))} TWD")
-    table.add_row("Max Drawdown", f"{report.summary.max_drawdown} TWD")
-    table.add_row("Daily Halts", str(report.daily_halts))
-    console.print(table)
 
 
 @app.command("journal")

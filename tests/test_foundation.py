@@ -273,6 +273,13 @@ class TestTWSessionCalendar:
             is SessionPhase.CLOSED
         )
 
+    def test_previous_trading_day_on_weekend_and_holiday(self) -> None:
+        cal = TWSessionCalendar()
+        assert not cal.is_trading_day(date(2026, 1, 3))  # Saturday
+        assert cal.previous_trading_day(date(2026, 1, 3)) == date(2026, 1, 2)
+        assert not cal.is_trading_day(date(2027, 1, 1))  # New Year's Day holiday
+        assert cal.previous_trading_day(date(2027, 1, 1)) == date(2026, 12, 31)
+
     def test_session_window_and_next_session_window(self) -> None:
         cal = TWSessionCalendar()
         # 2025-01-06 is Monday (trading day); 2025-01-05 is Sunday (weekend)
