@@ -516,7 +516,6 @@ class BacktestRunner:
                 open_trade = self._process_events(
                     events=events,
                     day=day,
-                    symbol=norm_symbol,
                     board_lot=ticker_meta.board_lot,
                     engine=engine,
                     risk_engine=risk_engine,
@@ -535,7 +534,6 @@ class BacktestRunner:
                     open_trade = self._process_events(
                         events=[eod_event],
                         day=day,
-                        symbol=norm_symbol,
                         board_lot=ticker_meta.board_lot,
                         engine=engine,
                         risk_engine=risk_engine,
@@ -731,7 +729,6 @@ class BacktestRunner:
                     open_trades[sym] = self._process_events(
                         events=events,
                         day=day,
-                        symbol=sym,
                         board_lot=meta_by_sym[sym].board_lot,
                         engine=engine,
                         risk_engine=risk_engine,
@@ -750,7 +747,6 @@ class BacktestRunner:
                             open_trades[sym] = self._process_events(
                                 events=[eod_event],
                                 day=day,
-                                symbol=sym,
                                 board_lot=meta_by_sym[sym].board_lot,
                                 engine=engines[sym],
                                 risk_engine=risk_engine,
@@ -794,7 +790,6 @@ class BacktestRunner:
         *,
         events: list[SignalEvent],
         day: date,
-        symbol: str,
         board_lot: int,
         engine: SymbolAuctionEngine,
         risk_engine: IntradayRiskEngine,
@@ -803,7 +798,6 @@ class BacktestRunner:
         record_to_journal: bool,
         aggressive_profit_roll: bool,
     ) -> OpenIntradayTrade | None:
-        del symbol
         for event in events:
             outcome = apply_intraday_position_event(
                 event,

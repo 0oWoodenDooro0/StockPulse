@@ -354,10 +354,7 @@ def _load_prior_profile_and_pocs(
     if prior_profile is None:
         return None, []
 
-    untouched = compute_untouched_prior_pocs(by_day, prior_days)
-    if prior_profile.poc not in untouched:
-        untouched = sorted({*untouched, prior_profile.poc})
-    return prior_profile, untouched
+    return prior_profile, compute_untouched_prior_pocs(by_day, prior_days)
 
 
 def _load_weekly_profile_and_pocs(
