@@ -11,24 +11,34 @@ from typing import Protocol
 from pydantic import BaseModel, ConfigDict, Field
 
 from stockpulse.config import AppSettings, StrategyMode, dedupe_tw_symbols
+from stockpulse.engine.lifecycle import (
+    SWING_EXIT_EVENTS,
+    OpenIntradayTrade,
+    apply_intraday_position_event,
+    close_swing_position,
+    open_swing_position,
+    promote_swing_stop_to_be,
+)
 from stockpulse.engine.state_machine import (
-    ActivePositionPlan,
     EngineState,
     SignalEvent,
     SignalEventType,
     SymbolAuctionEngine,
 )
 from stockpulse.engine.swing_machine import SwingAuctionEngine
-from stockpulse.engine.volume_profile import VolumeProfile, build_volume_profile_from_bars
-from stockpulse.journal.store import IntradayJournal, JournalTradeRecord
-from stockpulse.market.calendar import TAIPEI_TZ, TWSessionCalendar
+from stockpulse.engine.volume_profile import (
+    PRIOR_POC_LOOKBACK_DAYS,
+    VolumeProfile,
+    build_volume_profile_from_bars,
+    compute_untouched_prior_pocs,
+)
+from stockpulse.journal.store import IntradayJournal
+from stockpulse.market.calendar import EOD_FLATTEN_TIME, TAIPEI_TZ, TWSessionCalendar
 from stockpulse.market.fugle import LocalBarAggregator
 from stockpulse.market.models import CandleBar, OrderflowMode, TickerMeta, TradePrint, TradeSide
 from stockpulse.notify.discord import DiscordNotifier
 from stockpulse.risk.engine import (
     IntradayRiskEngine,
-    SizingDecision,
-    calculate_trade_pnl,
     compute_cost_adjusted_be,
 )
 from stockpulse.risk.swing import (
@@ -38,24 +48,6 @@ from stockpulse.risk.swing import (
 )
 
 logger = logging.getLogger(__name__)
-
-_EXIT_EVENTS = frozenset(
-    {
-        SignalEventType.STOP_LOSS,
-        SignalEventType.TAKE_PROFIT_POC,
-        SignalEventType.TRAILING_STOP,
-        SignalEventType.EOD_FLATTEN,
-    }
-)
-_SWING_EXIT_EVENTS = frozenset(
-    {
-        SignalEventType.STOP_LOSS,
-        SignalEventType.TAKE_PROFIT_POC,
-        SignalEventType.TRAILING_STOP,
-        SignalEventType.BALANCE_RETURN_EXIT,
-    }
-)
-_PRIOR_POC_LOOKBACK_DAYS = 5
 
 
 class _RestClientProtocol(Protocol):
@@ -102,17 +94,6 @@ class SymbolScanRow(BaseModel):
     cvd: int = 0
     orderflow_mode: OrderflowMode = OrderflowMode.TICK_AGGRESSOR
     degraded_reason: str | None = None
-
-
-@dataclass
-class _OpenLiveTrade:
-    side: TradeSide
-    entry_time: datetime
-    entry_price: Decimal
-    initial_stop: Decimal
-    shares: int
-    max_loss: Decimal
-    cost_adjusted_be: Decimal | None
 
 
 @dataclass
@@ -260,7 +241,6 @@ def bootstrap_watch_session(
 ) -> WatchBootstrapResult:
     """Bootstrap prior volume profiles and intraday history for live watching."""
     is_swing = settings.strategy_mode == StrategyMode.SWING
-    prev_day = calendar.previous_trading_day(session_date)
     engines: dict[str, SymbolAuctionEngine | SwingAuctionEngine] = {}
     meta_by_symbol: dict[str, TickerMeta] = {}
     last_prices: dict[str, Decimal] = {}
@@ -290,8 +270,7 @@ def bootstrap_watch_session(
                 rest_client,
                 calendar,
                 sym,
-                prev_day,
-                include_lookback_pocs=True,
+                session_date,
             )
             if prior_profile is None:
                 logger.warning(
@@ -354,27 +333,20 @@ def bootstrap_watch_session(
     )
 
 
-def _lookback_start(calendar: TWSessionCalendar, prev_day: date) -> date:
-    cursor = prev_day
-    for _ in range(_PRIOR_POC_LOOKBACK_DAYS - 1):
-        cursor = calendar.previous_trading_day(cursor)
-    return cursor
-
-
 def _load_prior_profile_and_pocs(
     rest_client: _RestClientProtocol,
     calendar: TWSessionCalendar,
     symbol: str,
-    prev_day: date,
-    *,
-    include_lookback_pocs: bool = False,
+    session_date: date,
 ) -> tuple[VolumeProfile | None, list[Decimal]]:
-    start_day = _lookback_start(calendar, prev_day) if include_lookback_pocs else prev_day
-    raw_bars = rest_client.fetch_historical_candles(symbol, start_day, prev_day, timeframe=5)
+    prior_days = calendar.previous_n_trading_days(session_date, PRIOR_POC_LOOKBACK_DAYS)
+    prev_day = prior_days[-1]
+    prior_day_set = set(prior_days)
+    raw_bars = rest_client.fetch_historical_candles(symbol, prior_days[0], prev_day, timeframe=5)
     by_day: dict[date, list[CandleBar]] = defaultdict(list)
     for bar in raw_bars:
         bar_day = bar.timestamp.astimezone(TAIPEI_TZ).date()
-        if bar_day <= prev_day:
+        if bar_day in prior_day_set:
             by_day[bar_day].append(bar)
 
     prev_bars = by_day.get(prev_day, [])
@@ -382,21 +354,7 @@ def _load_prior_profile_and_pocs(
     if prior_profile is None:
         return None, []
 
-    if not include_lookback_pocs:
-        return prior_profile, [prior_profile.poc]
-
-    untouched_pocs: set[Decimal] = set()
-    for d in sorted(by_day):
-        day_bars = by_day[d]
-        day_vp = build_volume_profile_from_bars(day_bars)
-        if day_vp is None:
-            continue
-        day_low = min(b.low for b in day_bars)
-        day_high = max(b.high for b in day_bars)
-        untouched_pocs = {p for p in untouched_pocs if not (day_low <= p <= day_high)}
-        untouched_pocs.add(day_vp.poc)
-    untouched_pocs.add(prior_profile.poc)
-    return prior_profile, sorted(untouched_pocs)
+    return prior_profile, compute_untouched_prior_pocs(by_day, prior_days)
 
 
 def _load_weekly_profile_and_pocs(
@@ -430,18 +388,9 @@ def _load_weekly_profile_and_pocs(
     if weekly_profile is None:
         return None, []
 
-    untouched_pocs: set[Decimal] = set()
-    for d in sorted(by_day):
-        day_bars = by_day[d]
-        day_vp = build_volume_profile_from_bars(day_bars)
-        if day_vp is None:
-            continue
-        day_low = min(b.low for b in day_bars)
-        day_high = max(b.high for b in day_bars)
-        untouched_pocs = {p for p in untouched_pocs if not (day_low <= p <= day_high)}
-        untouched_pocs.add(day_vp.poc)
-    untouched_pocs.add(weekly_profile.poc)
-    return weekly_profile, sorted(untouched_pocs)
+    untouched = set(compute_untouched_prior_pocs(by_day, prior_days))
+    untouched.add(weekly_profile.poc)
+    return weekly_profile, sorted(untouched)
 
 
 def _replay_swing_chronologically(
@@ -537,7 +486,6 @@ def run_scan(
     """Scan symbols using throttled REST snapshots, isolating per-symbol failures."""
     scan_date = as_of_date or datetime.now(TAIPEI_TZ).date()
     is_swing = settings.strategy_mode == StrategyMode.SWING
-    prev_day = calendar.previous_trading_day(scan_date)
     rows: list[SymbolScanRow] = []
 
     for sym in dedupe_tw_symbols(symbols):
@@ -597,7 +545,7 @@ def run_scan(
                 continue
 
             prior_profile, prior_pocs = _load_prior_profile_and_pocs(
-                rest_client, calendar, sym, prev_day
+                rest_client, calendar, sym, scan_date
             )
             if prior_profile is None:
                 logger.warning(
@@ -664,7 +612,7 @@ def _process_live_events(
     *,
     meta_by_symbol: dict[str, TickerMeta],
     engines: dict[str, SymbolAuctionEngine],
-    open_trades: dict[str, _OpenLiveTrade],
+    open_trades: dict[str, OpenIntradayTrade],
     emitted_events: list[SignalEvent],
     risk_engine: IntradayRiskEngine,
     journal: IntradayJournal,
@@ -678,100 +626,33 @@ def _process_live_events(
         emitted_events.append(event)
         meta = meta_by_symbol[event.symbol]
         engine = engines[event.symbol]
-        sizing: SizingDecision | None = None
+        outcome = apply_intraday_position_event(
+            event,
+            open_trade=open_trades.get(event.symbol),
+            engine=engine,
+            risk_engine=risk_engine,
+            board_lot=meta.board_lot,
+            settings=settings,
+            mode="LIVE",
+            aggressive_profit_roll=aggressive_profit_roll,
+        )
+        sizing = outcome.sizing
+        if outcome.open_trade is not None:
+            open_trades[event.symbol] = outcome.open_trade
+        else:
+            open_trades.pop(event.symbol, None)
 
-        if event.event_type == SignalEventType.ENTRY_TRIGGER:
-            if (
-                event.symbol not in open_trades
-                and event.side is not None
-                and event.stop_price is not None
-            ):
-                sizing = risk_engine.evaluate_entry(
-                    event.symbol,
-                    event.side,
-                    event.price,
-                    event.stop_price,
-                    board_lot=meta.board_lot,
-                    allow_odd_lot=settings.allow_odd_lot,
-                    fee_discount=settings.broker_fee_discount,
-                    aggressive_profit_roll=aggressive_profit_roll,
-                    enforce_cash_cap=settings.enforce_cash_cap,
+        if outcome.opened:
+            journal.upsert_daily_session(risk_engine.state)
+        elif outcome.closed_trade is not None:
+            journal.record_trade(outcome.closed_trade)
+            journal.upsert_daily_session(risk_engine.state)
+            if risk_engine.state.halted and not halted_notified:
+                halted_notified = True
+                notifier.send_payload(
+                    notifier.format_halt_embed(risk_engine.state),
+                    dry_run=dry_run,
                 )
-                if sizing.approved:
-                    engine.confirm_position_opened(
-                        ActivePositionPlan(
-                            side=event.side,
-                            entry_price=event.price,
-                            stop_price=event.stop_price,
-                            initial_stop_price=event.stop_price,
-                            retest_extreme=event.retest_extreme or event.price,
-                            target_poc=event.target_poc,
-                            is_trend_extension=event.is_trend_extension,
-                            cost_adjusted_be=sizing.cost_adjusted_be,
-                        )
-                    )
-                    risk_engine.register_open_risk(
-                        event.symbol,
-                        sizing.estimated_max_loss,
-                        notional=sizing.required_cash,
-                    )
-                    open_trades[event.symbol] = _OpenLiveTrade(
-                        side=event.side,
-                        entry_time=event.timestamp,
-                        entry_price=event.price,
-                        initial_stop=event.stop_price,
-                        shares=sizing.shares,
-                        max_loss=sizing.estimated_max_loss,
-                        cost_adjusted_be=sizing.cost_adjusted_be,
-                    )
-                    journal.upsert_daily_session(risk_engine.state)
-
-        elif event.event_type == SignalEventType.MOVE_TO_BE:
-            active = open_trades.get(event.symbol)
-            if active is not None and active.cost_adjusted_be is not None:
-                engine.update_stop_price(active.cost_adjusted_be, moved_to_be=True)
-
-        elif event.event_type in _EXIT_EVENTS:
-            active = open_trades.pop(event.symbol, None)
-            if active is not None:
-                gross, fees, net = calculate_trade_pnl(
-                    active.side,
-                    active.entry_price,
-                    event.price,
-                    active.shares,
-                    settings.broker_fee_discount,
-                )
-                r_mult = net / active.max_loss if active.max_loss > Decimal("0") else None
-                risk_engine.record_closed_trade(event.symbol, net)
-                engine.mark_position_closed()
-                trade_day = event.timestamp.astimezone(TAIPEI_TZ).date()
-                journal.record_trade(
-                    JournalTradeRecord(
-                        trade_date=trade_day,
-                        symbol=event.symbol,
-                        side=active.side,
-                        mode="LIVE",
-                        entry_time=active.entry_time,
-                        exit_time=event.timestamp,
-                        entry_price=active.entry_price,
-                        exit_price=event.price,
-                        stop_price=active.initial_stop,
-                        shares=active.shares,
-                        gross_pnl=gross,
-                        fees_and_tax=fees,
-                        net_pnl=net,
-                        r_multiple=r_mult,
-                        exit_reason=event.event_type.value,
-                        notes=f"orderflow_mode={event.orderflow_mode.value}",
-                    )
-                )
-                journal.upsert_daily_session(risk_engine.state)
-                if risk_engine.state.halted and not halted_notified:
-                    halted_notified = True
-                    notifier.send_payload(
-                        notifier.format_halt_embed(risk_engine.state),
-                        dry_run=dry_run,
-                    )
 
         journal.record_signal_event(
             timestamp=event.timestamp,
@@ -803,7 +684,7 @@ def _process_live_trade_step(
     aggregator: LocalBarAggregator,
     meta_by_symbol: dict[str, TickerMeta],
     engines: dict[str, SymbolAuctionEngine],
-    open_trades: dict[str, _OpenLiveTrade],
+    open_trades: dict[str, OpenIntradayTrade],
     emitted_events: list[SignalEvent],
     risk_engine: IntradayRiskEngine,
     journal: IntradayJournal,
@@ -885,63 +766,37 @@ def _process_swing_live_events(
         sizing: SwingSizingDecision | None = None
 
         if event.event_type == SignalEventType.ENTRY_TRIGGER:
-            if (
-                event.symbol not in risk_engine.state.open_positions
-                and event.stop_price is not None
-            ):
-                sizing = risk_engine.evaluate_entry(
-                    event.symbol,
-                    TradeSide.LONG,
-                    event.price,
-                    event.stop_price,
-                    allow_odd_lot=settings.allow_odd_lot,
-                    board_lot=meta.board_lot,
-                    fee_discount=settings.broker_fee_discount,
-                    odd_lot_min_commission=settings.odd_lot_min_commission,
-                )
-                if sizing.approved and sizing.cost_adjusted_be is not None:
-                    entry_date = event.timestamp.astimezone(TAIPEI_TZ).date()
-                    pos = OpenSwingPosition(
-                        symbol=event.symbol,
-                        entry_date=entry_date,
-                        entry_price=event.price,
-                        stop_price=event.stop_price,
-                        shares=sizing.shares,
-                        cost_basis=sizing.cost_basis,
-                        risk_amount=sizing.estimated_max_loss,
-                        target_price=event.target_poc,
-                    )
-                    risk_engine.register_open_position(pos)
-                    engine.confirm_position_opened(
-                        entry_price=event.price,
-                        stop_price=event.stop_price,
-                        entry_date=entry_date,
-                        cost_adjusted_be=sizing.cost_adjusted_be,
-                        target_price=event.target_poc,
-                        is_trend_extension=event.is_trend_extension,
-                        retest_swing_high=event.retest_extreme,
-                    )
-                    entry_times[event.symbol] = event.timestamp
-                    with journal.transaction():
-                        journal.upsert_open_position(pos, source="SWING_LIVE")
-                        journal.upsert_portfolio_state(risk_engine.state, mode="swing")
+            entry_date = event.timestamp.astimezone(TAIPEI_TZ).date()
+            pos, sizing = open_swing_position(
+                event,
+                entry_date=entry_date,
+                engine=engine,
+                risk_engine=risk_engine,
+                board_lot=meta.board_lot,
+                settings=settings,
+            )
+            if pos is not None:
+                entry_times[event.symbol] = event.timestamp
+                with journal.transaction():
+                    journal.upsert_open_position(pos, source="SWING_LIVE")
+                    journal.upsert_portfolio_state(risk_engine.state, mode="swing")
 
         elif event.event_type == SignalEventType.MOVE_TO_BE:
-            pos = risk_engine.state.open_positions.get(event.symbol)
             active_pos = engine.active_position
             new_stop = (
                 active_pos.stop_price if active_pos is not None else event.stop_price
             )
-            if pos is not None and new_stop is not None and new_stop > pos.stop_price:
-                updated = risk_engine.update_open_stop(
+            if new_stop is not None:
+                updated = promote_swing_stop_to_be(
                     event.symbol,
                     new_stop,
-                    new_risk_amount=Decimal("0"),
+                    engine=engine,
+                    risk_engine=risk_engine,
                 )
-                engine.update_stop_price(new_stop, moved_to_be=True)
-                with journal.transaction():
-                    journal.upsert_open_position(updated, source="SWING_LIVE")
-                    journal.upsert_portfolio_state(risk_engine.state, mode="swing")
+                if updated is not None:
+                    with journal.transaction():
+                        journal.upsert_open_position(updated, source="SWING_LIVE")
+                        journal.upsert_portfolio_state(risk_engine.state, mode="swing")
 
         elif event.event_type == SignalEventType.STOP_BREACHED_T0_LOCKED:
             pos = risk_engine.state.open_positions.get(event.symbol)
@@ -952,23 +807,26 @@ def _process_swing_live_events(
                     journal.upsert_open_position(updated, source="SWING_LIVE")
                     journal.upsert_portfolio_state(risk_engine.state, mode="swing")
 
-        elif event.event_type in _SWING_EXIT_EVENTS:
+        elif event.event_type in SWING_EXIT_EVENTS:
             pos = risk_engine.state.open_positions.get(event.symbol)
             if pos is not None:
-                gross, fees, net = calculate_trade_pnl(
-                    TradeSide.LONG,
-                    pos.entry_price,
-                    event.price,
-                    pos.shares,
-                    settings.broker_fee_discount,
-                    day_trade=False,
-                    symbol=event.symbol,
-                    board_lot=meta.board_lot,
-                    odd_lot_min_commission=settings.odd_lot_min_commission,
-                )
                 exit_date = event.timestamp.astimezone(TAIPEI_TZ).date()
+                entry_time = entry_times.get(
+                    event.symbol,
+                    datetime.combine(pos.entry_date, datetime.min.time(), tzinfo=TAIPEI_TZ),
+                )
                 try:
-                    risk_engine.record_closed_trade(event.symbol, exit_date, net)
+                    record = close_swing_position(
+                        event,
+                        pos=pos,
+                        entry_time=entry_time,
+                        exit_date=exit_date,
+                        engine=engine,
+                        risk_engine=risk_engine,
+                        board_lot=meta.board_lot,
+                        settings=settings,
+                        mode="SWING_LIVE",
+                    )
                 except ValueError as exc:
                     logger.warning(
                         "status=DEGRADED swing_exit symbol=%s cause=%s",
@@ -977,36 +835,9 @@ def _process_swing_live_events(
                     )
                     _restore_swing_position(engine, pos, meta, settings)
                 else:
-                    engine.mark_position_closed()
-                    entry_time = entry_times.pop(
-                        event.symbol,
-                        datetime.combine(pos.entry_date, datetime.min.time(), tzinfo=TAIPEI_TZ),
-                    )
-                    r_mult = net / pos.risk_amount if pos.risk_amount > Decimal("0") else None
-                    notes = f"orderflow_mode={event.orderflow_mode.value}"
-                    if event.reason:
-                        notes = f"{notes};reason={event.reason}"
+                    entry_times.pop(event.symbol, None)
                     with journal.transaction():
-                        journal.record_trade(
-                            JournalTradeRecord(
-                                trade_date=exit_date,
-                                symbol=event.symbol,
-                                side=TradeSide.LONG,
-                                mode="SWING_LIVE",
-                                entry_time=entry_time,
-                                exit_time=event.timestamp,
-                                entry_price=pos.entry_price,
-                                exit_price=event.price,
-                                stop_price=pos.stop_price,
-                                shares=pos.shares,
-                                gross_pnl=gross,
-                                fees_and_tax=fees,
-                                net_pnl=net,
-                                r_multiple=r_mult,
-                                exit_reason=event.event_type.value,
-                                notes=notes,
-                            )
-                        )
+                        journal.record_trade(record)
                         journal.delete_open_position(event.symbol)
                         journal.upsert_portfolio_state(risk_engine.state, mode="swing")
                     if risk_engine.state.halted and not halted_notified:
@@ -1231,21 +1062,81 @@ async def run_watch(
         return []
 
     aggregator = LocalBarAggregator((1, 5))
-    open_trades: dict[str, _OpenLiveTrade] = {}
+    open_trades: dict[str, OpenIntradayTrade] = {}
+    last_prices = dict(bootstrapped.last_prices)
     emitted_events = []
     halted_notified = risk_engine.state.halted
 
     async for trade in stream_client.stream_trades(validated):
-        engine = engines.get(trade.symbol)
-        if engine is None:
+        trade_day = trade.timestamp.astimezone(TAIPEI_TZ).date()
+        if trade_day < risk_engine.state.trade_date:
             continue
 
-        trade_day = trade.timestamp.astimezone(TAIPEI_TZ).date()
-        if trade_day != risk_engine.state.trade_date:
+        if trade_day > risk_engine.state.trade_date:
+            if open_trades:
+                prev_eod_ts = datetime.combine(
+                    risk_engine.state.trade_date, EOD_FLATTEN_TIME, tzinfo=TAIPEI_TZ
+                )
+                flatten_events: list[SignalEvent] = []
+                for sym, active in list(open_trades.items()):
+                    prev_engine = engines.get(sym)
+                    if prev_engine is None:
+                        continue
+                    ev = prev_engine.check_eod_flatten(
+                        prev_eod_ts, last_prices.get(sym, active.entry_price)
+                    )
+                    if ev is not None:
+                        flatten_events.append(ev)
+                if flatten_events:
+                    halted_notified = _process_live_events(
+                        flatten_events,
+                        meta_by_symbol=meta_by_symbol,
+                        engines=engines,
+                        open_trades=open_trades,
+                        emitted_events=emitted_events,
+                        risk_engine=risk_engine,
+                        journal=journal,
+                        notifier=notifier,
+                        settings=settings,
+                        dry_run=dry_run,
+                        aggressive_profit_roll=aggressive_profit_roll,
+                        halted_notified=halted_notified,
+                    )
+
+                    if max_events is not None and len(emitted_events) >= max_events:
+                        break
+
             next_equity = risk_engine.state.starting_equity + risk_engine.state.realized_pnl
             risk_engine.reset_for_day(trade_day, next_equity)
             journal.upsert_daily_session(risk_engine.state)
             halted_notified = False
+
+            rolled = bootstrap_watch_session(
+                validated,
+                session_date=trade_day,
+                settings=settings,
+                rest_client=rest_client,
+                calendar=calendar,
+            )
+            engines = {
+                sym: eng
+                for sym, eng in rolled.engines.items()
+                if isinstance(eng, SymbolAuctionEngine)
+            }
+            meta_by_symbol = rolled.meta_by_symbol
+            last_prices = dict(rolled.last_prices)
+            aggregator = LocalBarAggregator((1, 5))
+            open_trades = {}
+            if not engines:
+                logger.warning(
+                    "status=DEGRADED watch_rollover trade_date=%s cause=no_symbols_bootstrapped",
+                    trade_day.isoformat(),
+                )
+                continue
+
+        if trade.symbol not in engines:
+            continue
+        last_prices[trade.symbol] = trade.price
 
         halted_notified = _process_live_trade_step(
             trade,

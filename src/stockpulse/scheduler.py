@@ -10,6 +10,7 @@ from datetime import date, datetime
 from decimal import Decimal
 
 from stockpulse.config import AppSettings, StrategyMode
+from stockpulse.engine.lifecycle import OpenIntradayTrade
 from stockpulse.engine.state_machine import SignalEvent, SymbolAuctionEngine
 from stockpulse.engine.swing_machine import SwingAuctionEngine
 from stockpulse.journal.store import IntradayJournal
@@ -19,7 +20,6 @@ from stockpulse.notify.discord import DiscordNotifier
 from stockpulse.risk.engine import DailySessionRiskState, IntradayRiskEngine
 from stockpulse.risk.swing import PortfolioRiskState, SwingRiskEngine
 from stockpulse.runner import (
-    _OpenLiveTrade,
     _process_live_events,
     _process_live_trade_step,
     _process_swing_live_trade_step,
@@ -316,7 +316,7 @@ async def run_trading_session(
     )
 
     aggregator = LocalBarAggregator((15, 60) if is_swing else (1, 5))
-    open_trades: dict[str, _OpenLiveTrade] = {}
+    open_trades: dict[str, OpenIntradayTrade] = {}
     swing_entry_times: dict[str, datetime] = {}
     emitted_events: list[SignalEvent] = []
     halted_notified = current_state.halted

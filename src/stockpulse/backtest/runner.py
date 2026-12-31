@@ -12,40 +12,34 @@ from typing import Protocol
 from pydantic import BaseModel, ConfigDict, Field
 
 from stockpulse.config import AppSettings, StrategyMode, dedupe_tw_symbols, normalize_tw_symbol
+from stockpulse.engine.lifecycle import (
+    SWING_EXIT_EVENTS,
+    OpenIntradayTrade,
+    apply_intraday_position_event,
+    close_swing_position,
+    open_swing_position,
+    promote_swing_stop_to_be,
+)
 from stockpulse.engine.state_machine import (
-    ActivePositionPlan,
     SignalEvent,
     SignalEventType,
     SymbolAuctionEngine,
 )
 from stockpulse.engine.swing_machine import SwingAuctionEngine
-from stockpulse.engine.volume_profile import VolumeProfile, build_volume_profile_from_bars
+from stockpulse.engine.volume_profile import (
+    PRIOR_POC_LOOKBACK_DAYS,
+    VolumeProfile,
+    build_volume_profile_from_bars,
+    compute_untouched_prior_pocs,
+)
 from stockpulse.journal.store import IntradayJournal, JournalSummary, JournalTradeRecord
 from stockpulse.market.calendar import EOD_FLATTEN_TIME, TAIPEI_TZ, TWSessionCalendar
 from stockpulse.market.models import CandleBar, OrderflowMode, TickerMeta, TradeSide
 from stockpulse.risk.engine import IntradayRiskEngine, calculate_trade_pnl
-from stockpulse.risk.swing import OpenSwingPosition, SwingRiskEngine
+from stockpulse.risk.swing import SwingRiskEngine
 from stockpulse.screener import evaluate_candidate, rank_daily_candidates
 
 logger = logging.getLogger(__name__)
-
-_EXIT_EVENTS = frozenset(
-    {
-        SignalEventType.STOP_LOSS,
-        SignalEventType.TAKE_PROFIT_POC,
-        SignalEventType.TRAILING_STOP,
-        SignalEventType.EOD_FLATTEN,
-    }
-)
-
-_SWING_EXIT_EVENTS = frozenset(
-    {
-        SignalEventType.STOP_LOSS,
-        SignalEventType.TAKE_PROFIT_POC,
-        SignalEventType.TRAILING_STOP,
-        SignalEventType.BALANCE_RETURN_EXIT,
-    }
-)
 
 
 class _HistoricalRestClient(Protocol):
@@ -98,17 +92,6 @@ class DynamicBacktestReport(BaseModel):
     daily_selections: dict[date, list[str]] = Field(default_factory=dict)
     per_symbol_net_pnl: dict[str, Decimal] = Field(default_factory=dict)
     per_symbol_trades: dict[str, int] = Field(default_factory=dict)
-
-
-@dataclass
-class _OpenBacktestTrade:
-    side: TradeSide
-    entry_time: datetime
-    entry_price: Decimal
-    initial_stop: Decimal
-    shares: int
-    max_loss: Decimal
-    cost_adjusted_be: Decimal | None
 
 
 @dataclass
@@ -380,98 +363,57 @@ class BacktestRunner:
         halt_triggered = False
         for event in events:
             if event.event_type == SignalEventType.ENTRY_TRIGGER:
-                if open_trade is not None or event.stop_price is None:
+                if open_trade is not None:
                     continue
-                sizing = risk_engine.evaluate_entry(
-                    symbol,
-                    TradeSide.LONG,
-                    event.price,
-                    event.stop_price,
-                    allow_odd_lot=self._settings.allow_odd_lot,
-                    board_lot=board_lot,
-                    fee_discount=self._settings.broker_fee_discount,
-                    odd_lot_min_commission=self._settings.odd_lot_min_commission,
-                )
-                if not sizing.approved or sizing.cost_adjusted_be is None:
-                    continue
-                risk_engine.register_open_position(
-                    OpenSwingPosition(
-                        symbol=symbol,
-                        entry_date=day,
-                        entry_price=event.price,
-                        stop_price=event.stop_price,
-                        shares=sizing.shares,
-                        cost_basis=sizing.cost_basis,
-                        risk_amount=sizing.estimated_max_loss,
-                        target_price=event.target_poc,
-                    )
-                )
-                engine.confirm_position_opened(
-                    entry_price=event.price,
-                    stop_price=event.stop_price,
+                pos, sizing = open_swing_position(
+                    event,
                     entry_date=day,
-                    cost_adjusted_be=sizing.cost_adjusted_be,
-                    target_price=event.target_poc,
-                    is_trend_extension=event.is_trend_extension,
-                    retest_swing_high=event.retest_extreme,
+                    engine=engine,
+                    risk_engine=risk_engine,
+                    board_lot=board_lot,
+                    settings=self._settings,
                 )
+                if pos is None or sizing is None or sizing.cost_adjusted_be is None:
+                    continue
                 open_trade = _OpenSwingBacktestTrade(
                     entry_time=event.timestamp,
-                    entry_price=event.price,
-                    initial_stop=event.stop_price,
-                    current_stop=event.stop_price,
-                    shares=sizing.shares,
-                    max_loss=sizing.estimated_max_loss,
+                    entry_price=pos.entry_price,
+                    initial_stop=pos.stop_price,
+                    current_stop=pos.stop_price,
+                    shares=pos.shares,
+                    max_loss=pos.risk_amount,
                     cost_adjusted_be=sizing.cost_adjusted_be,
                 )
             elif event.event_type == SignalEventType.MOVE_TO_BE:
                 if open_trade is not None and open_trade.cost_adjusted_be > open_trade.current_stop:
-                    open_trade.current_stop = open_trade.cost_adjusted_be
-                    risk_engine.update_open_stop(
+                    updated = promote_swing_stop_to_be(
                         symbol,
                         open_trade.cost_adjusted_be,
-                        new_risk_amount=Decimal("0"),
+                        engine=engine,
+                        risk_engine=risk_engine,
                     )
-                    engine.update_stop_price(open_trade.cost_adjusted_be, moved_to_be=True)
-            elif event.event_type in _SWING_EXIT_EVENTS and open_trade is not None:
-                gross, fees, net = calculate_trade_pnl(
-                    TradeSide.LONG,
-                    open_trade.entry_price,
-                    event.price,
-                    open_trade.shares,
-                    self._settings.broker_fee_discount,
-                    day_trade=False,
-                    symbol=symbol,
-                    board_lot=board_lot,
-                    odd_lot_min_commission=self._settings.odd_lot_min_commission,
-                )
-                r_mult = net / open_trade.max_loss if open_trade.max_loss > Decimal("0") else None
+                    if updated is not None:
+                        open_trade.current_stop = updated.stop_price
+            elif event.event_type in SWING_EXIT_EVENTS and open_trade is not None:
+                pos = risk_engine.state.open_positions.get(symbol)
+                if pos is None:
+                    continue
                 was_halted = risk_engine.state.halted
-                risk_engine.record_closed_trade(symbol, day, net)
+                record = close_swing_position(
+                    event,
+                    pos=pos,
+                    entry_time=open_trade.entry_time,
+                    exit_date=day,
+                    engine=engine,
+                    risk_engine=risk_engine,
+                    board_lot=board_lot,
+                    settings=self._settings,
+                    mode="SWING_BACKTEST",
+                    stop_price_for_record=open_trade.initial_stop,
+                    risk_amount_for_r=open_trade.max_loss,
+                )
                 if not was_halted and risk_engine.state.halted:
                     halt_triggered = True
-                engine.mark_position_closed()
-                notes = f"orderflow_mode={OrderflowMode.BAR_PROXY.value}"
-                if event.reason:
-                    notes = f"{notes};reason={event.reason}"
-                record = JournalTradeRecord(
-                    trade_date=day,
-                    symbol=symbol,
-                    side=TradeSide.LONG,
-                    mode="SWING_BACKTEST",
-                    entry_time=open_trade.entry_time,
-                    exit_time=event.timestamp,
-                    entry_price=open_trade.entry_price,
-                    exit_price=event.price,
-                    stop_price=open_trade.initial_stop,
-                    shares=open_trade.shares,
-                    gross_pnl=gross,
-                    fees_and_tax=fees,
-                    net_pnl=net,
-                    r_multiple=r_mult,
-                    exit_reason=event.event_type.value,
-                    notes=notes,
-                )
                 trades.append(record)
                 if record_to_journal and self._journal is not None:
                     self._journal.record_trade(record)
@@ -505,9 +447,11 @@ class BacktestRunner:
             )
 
         ticker_meta = self._rest_client.fetch_ticker_meta(norm_symbol)
-        first_prior_day = self._calendar.previous_trading_day(trading_days[0])
+        warmup_days = self._calendar.previous_n_trading_days(
+            trading_days[0], PRIOR_POC_LOOKBACK_DAYS
+        )
         bars_5m = self._rest_client.fetch_historical_candles(
-            norm_symbol, first_prior_day, end_date, timeframe=5
+            norm_symbol, warmup_days[0], end_date, timeframe=5
         )
         bars_1m = self._rest_client.fetch_historical_candles(
             norm_symbol, trading_days[0], end_date, timeframe=1
@@ -526,10 +470,10 @@ class BacktestRunner:
         trades: list[JournalTradeRecord] = []
         trading_days_evaluated = 0
         daily_halts = 0
-        untouched_prior_pocs: set[Decimal] = set()
 
         for day in trading_days:
-            prev_day = self._calendar.previous_trading_day(day)
+            prior_days = self._calendar.previous_n_trading_days(day, PRIOR_POC_LOOKBACK_DAYS)
+            prev_day = prior_days[-1]
             prior_bars = sorted(bars_5m_by_day.get(prev_day, []), key=_bar_completion_key)
             prior_profile = build_volume_profile_from_bars(prior_bars)
             if prior_profile is None:
@@ -542,14 +486,14 @@ class BacktestRunner:
                 )
                 continue
 
-            untouched_prior_pocs.add(prior_profile.poc)
+            prior_pocs = compute_untouched_prior_pocs(bars_5m_by_day, prior_days)
             risk_engine.reset_for_day(day, current_equity)
             trading_days_evaluated += 1
 
             engine = SymbolAuctionEngine(
                 norm_symbol,
                 prior_profile,
-                prior_pocs=sorted(untouched_prior_pocs),
+                prior_pocs=prior_pocs,
                 allow_short=self._settings.allow_short,
                 can_day_trade=ticker_meta.can_day_trade,
                 orderflow_mode=OrderflowMode.BAR_PROXY,
@@ -559,7 +503,7 @@ class BacktestRunner:
                 bars_1m_by_day.get(day, []) + bars_5m_by_day.get(day, []),
                 key=_bar_completion_key,
             )
-            open_trade: _OpenBacktestTrade | None = None
+            open_trade: OpenIntradayTrade | None = None
             last_close: Decimal | None = None
             last_ts: datetime | None = None
 
@@ -572,7 +516,6 @@ class BacktestRunner:
                 open_trade = self._process_events(
                     events=events,
                     day=day,
-                    symbol=norm_symbol,
                     board_lot=ticker_meta.board_lot,
                     engine=engine,
                     risk_engine=risk_engine,
@@ -591,7 +534,6 @@ class BacktestRunner:
                     open_trade = self._process_events(
                         events=[eod_event],
                         day=day,
-                        symbol=norm_symbol,
                         board_lot=ticker_meta.board_lot,
                         engine=engine,
                         risk_engine=risk_engine,
@@ -600,14 +542,6 @@ class BacktestRunner:
                         record_to_journal=record_to_journal,
                         aggressive_profit_roll=aggressive_profit_roll,
                     )
-
-            # Drop prior POCs that were touched during this completed session.
-            if engine.session_low is not None and engine.session_high is not None:
-                untouched_prior_pocs = {
-                    poc
-                    for poc in untouched_prior_pocs
-                    if not (engine.session_low <= poc <= engine.session_high)
-                }
 
             if risk_engine.state.halted:
                 daily_halts += 1
@@ -670,7 +604,9 @@ class BacktestRunner:
                 daily_halts=0,
             )
 
-        first_prior_day = self._calendar.previous_trading_day(trading_days[0])
+        warmup_days = self._calendar.previous_n_trading_days(
+            trading_days[0], PRIOR_POC_LOOKBACK_DAYS
+        )
         meta_by_sym: dict[str, TickerMeta] = {}
         bars_5m_by_sym: dict[str, dict[date, list[CandleBar]]] = {}
         bars_1m_by_sym: dict[str, dict[date, list[CandleBar]]] = {}
@@ -679,7 +615,7 @@ class BacktestRunner:
                 meta_by_sym[sym] = self._rest_client.fetch_ticker_meta(sym)
                 bars_5m_by_sym[sym] = _group_bars_by_day(
                     self._rest_client.fetch_historical_candles(
-                        sym, first_prior_day, end_date, timeframe=5
+                        sym, warmup_days[0], end_date, timeframe=5
                     )
                 )
                 bars_1m_by_sym[sym] = _group_bars_by_day(
@@ -706,12 +642,12 @@ class BacktestRunner:
         trading_days_evaluated = 0
         daily_halts = 0
         daily_selections: dict[date, list[str]] = {}
-        untouched_pocs: dict[str, set[Decimal]] = {sym: set() for sym in meta_by_sym}
 
         for day in trading_days:
             if current_equity <= Decimal("0"):
                 break
-            prev_day = self._calendar.previous_trading_day(day)
+            prior_days = self._calendar.previous_n_trading_days(day, PRIOR_POC_LOOKBACK_DAYS)
+            prev_day = prior_days[-1]
             evals = []
             prior_profiles: dict[str, VolumeProfile] = {}
 
@@ -725,7 +661,6 @@ class BacktestRunner:
                 if prior_profile is None:
                     continue
                 prior_profiles[sym] = prior_profile
-                untouched_pocs[sym].add(prior_profile.poc)
                 # Prior session's final close is Taiwan's statutory reference price for `day`.
                 evals.append(
                     evaluate_candidate(
@@ -761,10 +696,11 @@ class BacktestRunner:
                 for sym in selected:
                     meta = meta_by_sym[sym]
                     prior_profile = prior_profiles[sym]
+                    prior_pocs = compute_untouched_prior_pocs(bars_5m_by_sym[sym], prior_days)
                     engines[sym] = SymbolAuctionEngine(
                         sym,
                         prior_profile,
-                        prior_pocs=sorted(untouched_pocs[sym]),
+                        prior_pocs=prior_pocs,
                         allow_short=self._settings.allow_short,
                         can_day_trade=meta.can_day_trade,
                         orderflow_mode=OrderflowMode.BAR_PROXY,
@@ -776,7 +712,7 @@ class BacktestRunner:
                     merged_bars.extend(bars_5m_by_sym[sym].get(day, []))
                 merged_bars.sort(key=lambda b: (_bar_completion_key(b), b.symbol))
 
-                open_trades: dict[str, _OpenBacktestTrade | None] = {sym: None for sym in selected}
+                open_trades: dict[str, OpenIntradayTrade | None] = {sym: None for sym in selected}
                 last_close: dict[str, Decimal] = {}
                 last_ts: dict[str, datetime] = {}
 
@@ -793,7 +729,6 @@ class BacktestRunner:
                     open_trades[sym] = self._process_events(
                         events=events,
                         day=day,
-                        symbol=sym,
                         board_lot=meta_by_sym[sym].board_lot,
                         engine=engine,
                         risk_engine=risk_engine,
@@ -812,7 +747,6 @@ class BacktestRunner:
                             open_trades[sym] = self._process_events(
                                 events=[eod_event],
                                 day=day,
-                                symbol=sym,
                                 board_lot=meta_by_sym[sym].board_lot,
                                 engine=engines[sym],
                                 risk_engine=risk_engine,
@@ -827,16 +761,6 @@ class BacktestRunner:
                 current_equity += risk_engine.state.realized_pnl
                 if record_to_journal and self._journal is not None:
                     self._journal.upsert_daily_session(risk_engine.state)
-
-            # Update untouched POCs across every candidate symbol for the completed session.
-            for sym in meta_by_sym:
-                day_5m = bars_5m_by_sym[sym].get(day, [])
-                if day_5m:
-                    lo = min(b.low for b in day_5m)
-                    hi = max(b.high for b in day_5m)
-                    untouched_pocs[sym] = {
-                        poc for poc in untouched_pocs[sym] if not (lo <= poc <= hi)
-                    }
 
         summary = _summarize_records(trades)
         per_sym_pnl: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
@@ -866,92 +790,29 @@ class BacktestRunner:
         *,
         events: list[SignalEvent],
         day: date,
-        symbol: str,
         board_lot: int,
         engine: SymbolAuctionEngine,
         risk_engine: IntradayRiskEngine,
-        open_trade: _OpenBacktestTrade | None,
+        open_trade: OpenIntradayTrade | None,
         trades: list[JournalTradeRecord],
         record_to_journal: bool,
         aggressive_profit_roll: bool,
-    ) -> _OpenBacktestTrade | None:
+    ) -> OpenIntradayTrade | None:
         for event in events:
-            if event.event_type == SignalEventType.ENTRY_TRIGGER:
-                if open_trade is not None or event.side is None or event.stop_price is None:
-                    continue
-                sizing = risk_engine.evaluate_entry(
-                    symbol,
-                    event.side,
-                    event.price,
-                    event.stop_price,
-                    board_lot=board_lot,
-                    allow_odd_lot=self._settings.allow_odd_lot,
-                    fee_discount=self._settings.broker_fee_discount,
-                    aggressive_profit_roll=aggressive_profit_roll,
-                    enforce_cash_cap=self._settings.enforce_cash_cap,
-                )
-                if not sizing.approved:
-                    continue
-                engine.confirm_position_opened(
-                    ActivePositionPlan(
-                        side=event.side,
-                        entry_price=event.price,
-                        stop_price=event.stop_price,
-                        initial_stop_price=event.stop_price,
-                        retest_extreme=event.retest_extreme or event.price,
-                        target_poc=event.target_poc,
-                        is_trend_extension=event.is_trend_extension,
-                        cost_adjusted_be=sizing.cost_adjusted_be,
-                    )
-                )
-                risk_engine.register_open_risk(
-                    symbol,
-                    sizing.estimated_max_loss,
-                    notional=sizing.required_cash,
-                )
-                open_trade = _OpenBacktestTrade(
-                    side=event.side,
-                    entry_time=event.timestamp,
-                    entry_price=event.price,
-                    initial_stop=event.stop_price,
-                    shares=sizing.shares,
-                    max_loss=sizing.estimated_max_loss,
-                    cost_adjusted_be=sizing.cost_adjusted_be,
-                )
-            elif event.event_type == SignalEventType.MOVE_TO_BE:
-                if open_trade is not None and open_trade.cost_adjusted_be is not None:
-                    engine.update_stop_price(open_trade.cost_adjusted_be, moved_to_be=True)
-            elif event.event_type in _EXIT_EVENTS and open_trade is not None:
-                gross, fees, net = calculate_trade_pnl(
-                    open_trade.side,
-                    open_trade.entry_price,
-                    event.price,
-                    open_trade.shares,
-                    self._settings.broker_fee_discount,
-                )
-                r_mult = net / open_trade.max_loss if open_trade.max_loss > Decimal("0") else None
-                risk_engine.record_closed_trade(symbol, net)
-                engine.mark_position_closed()
-                record = JournalTradeRecord(
-                    trade_date=day,
-                    symbol=symbol,
-                    side=open_trade.side,
-                    mode="BACKTEST",
-                    entry_time=open_trade.entry_time,
-                    exit_time=event.timestamp,
-                    entry_price=open_trade.entry_price,
-                    exit_price=event.price,
-                    stop_price=open_trade.initial_stop,
-                    shares=open_trade.shares,
-                    gross_pnl=gross,
-                    fees_and_tax=fees,
-                    net_pnl=net,
-                    r_multiple=r_mult,
-                    exit_reason=event.event_type.value,
-                    notes=f"orderflow_mode={OrderflowMode.BAR_PROXY.value}",
-                )
-                trades.append(record)
+            outcome = apply_intraday_position_event(
+                event,
+                open_trade=open_trade,
+                engine=engine,
+                risk_engine=risk_engine,
+                board_lot=board_lot,
+                settings=self._settings,
+                mode="BACKTEST",
+                trade_date=day,
+                aggressive_profit_roll=aggressive_profit_roll,
+            )
+            open_trade = outcome.open_trade
+            if outcome.closed_trade is not None:
+                trades.append(outcome.closed_trade)
                 if record_to_journal and self._journal is not None:
-                    self._journal.record_trade(record)
-                open_trade = None
+                    self._journal.record_trade(outcome.closed_trade)
         return open_trade
