@@ -36,6 +36,15 @@ def _require_finite_decimal(name: str, value: Decimal) -> Decimal:
     return value
 
 
+def _validate_trade_date(trade_date: date) -> date:
+    """Reject ``datetime`` instances and non-``date`` values for exact-day filters."""
+    if isinstance(trade_date, datetime):
+        raise ValueError(f"trade_date must be a date, not datetime, got {trade_date!r}")
+    if not isinstance(trade_date, date):
+        raise ValueError(f"trade_date must be a date, got {trade_date!r}")
+    return trade_date
+
+
 class JournalTradeRecord(BaseModel):
     """Immutable completed intraday trade entry stored in SQLite."""
 
@@ -172,6 +181,8 @@ class IntradayJournal:
                 ON trades (trade_date, mode);
             CREATE INDEX IF NOT EXISTS idx_signal_events_symbol_time
                 ON signal_events (symbol, timestamp);
+            CREATE INDEX IF NOT EXISTS idx_signal_events_timestamp
+                ON signal_events (timestamp);
 
             CREATE TABLE IF NOT EXISTS open_positions (
                 symbol TEXT PRIMARY KEY,
@@ -346,6 +357,10 @@ class IntradayJournal:
         norm_symbol = normalize_tw_symbol(symbol)
         if price is not None:
             _require_finite_decimal("price", price)
+        # Normalize tz-aware timestamps to Asia/Taipei so ISO text sorts and range-filters
+        # chronologically against naive ``date``-boundary queries; instants are preserved.
+        if timestamp.tzinfo is not None:
+            timestamp = timestamp.astimezone(_TAIPEI_TZ)
         details_json = json.dumps(details or {}, default=_json_default, sort_keys=True)
         cursor = self._conn.execute(
             """
@@ -368,6 +383,7 @@ class IntradayJournal:
         self,
         symbol: str | None = None,
         event_type: str | None = None,
+        trade_date: date | None = None,
     ) -> list[dict[str, Any]]:
         """Query stored signal events ordered chronologically."""
         clauses: list[str] = []
@@ -378,6 +394,10 @@ class IntradayJournal:
         if event_type is not None:
             clauses.append("event_type = ?")
             params.append(event_type)
+        if trade_date is not None:
+            _validate_trade_date(trade_date)
+            clauses.append("timestamp >= ? AND timestamp < ?")
+            params.extend([trade_date.isoformat(), (trade_date + timedelta(days=1)).isoformat()])
 
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         rows = self._conn.execute(
@@ -611,8 +631,12 @@ class IntradayJournal:
         self,
         days: int | None = None,
         mode: str | None = None,
+        trade_date: date | None = None,
     ) -> list[JournalTradeRecord]:
-        """Return trades ordered chronologically, filtered by rolling ``days`` and ``mode``."""
+        """Return trades ordered chronologically, filtered by rolling ``days``, ``mode``,
+        and/or an exact ``trade_date`` (``days`` and ``trade_date`` are mutually exclusive)."""
+        if days is not None and trade_date is not None:
+            raise ValueError("days and trade_date are mutually exclusive")
         clauses: list[str] = []
         params: list[Any] = []
 
@@ -622,6 +646,11 @@ class IntradayJournal:
             cutoff = datetime.now(_TAIPEI_TZ).date() - timedelta(days=days - 1)
             clauses.append("trade_date >= ?")
             params.append(cutoff.isoformat())
+
+        if trade_date is not None:
+            _validate_trade_date(trade_date)
+            clauses.append("trade_date = ?")
+            params.append(trade_date.isoformat())
 
         if mode is not None:
             clauses.append("mode = ?")

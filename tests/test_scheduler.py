@@ -374,6 +374,99 @@ async def test_run_serve_once_full_day_wall_clock_eod_flatten_and_summary(
     assert clock.now >= datetime(2026, 1, 5, 13, 31, tzinfo=TAIPEI_TZ)
 
 
+async def test_run_serve_eod_summary_filters_journal_rows_to_trade_date(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from stockpulse.scheduler import run_serve
+
+    day = date(2026, 1, 5)  # Monday trading day
+    prev = date(2026, 1, 2)  # prior trading day rows must not leak into the summary
+    clock = _FakeClock(datetime(2026, 1, 5, 8, 40, tzinfo=TAIPEI_TZ))
+    rest = _FakeRest(_meta_2330(), {"2330": _prior_5m_bars("2330", date(2026, 1, 2))})
+    stream = _FakeStream(
+        prints_by_call=[_trigger_prints_for_day(day)],
+        clock=clock,
+        hold_open_after_prints=True,
+    )
+    notifier = _RecordingNotifier()
+
+    with IntradayJournal(tmp_path / "journal.db") as journal:
+        journal.record_trade(
+            JournalTradeRecord(
+                trade_date=prev,
+                symbol="2317",
+                side=TradeSide.LONG,
+                mode="LIVE",
+                entry_time=datetime(prev.year, prev.month, prev.day, 9, 10, tzinfo=TAIPEI_TZ),
+                exit_time=datetime(prev.year, prev.month, prev.day, 9, 30, tzinfo=TAIPEI_TZ),
+                entry_price=Decimal("100"),
+                exit_price=Decimal("102"),
+                stop_price=Decimal("99"),
+                shares=1000,
+                gross_pnl=Decimal("2000"),
+                fees_and_tax=Decimal("200"),
+                net_pnl=Decimal("77777"),
+            )
+        )
+        journal.record_signal_event(
+            timestamp=datetime(prev.year, prev.month, prev.day, 9, 31, tzinfo=TAIPEI_TZ),
+            symbol="2317",
+            event_type="PREV_DAY_MARKER",
+        )
+        trade_query_dates: list[date | None] = []
+        event_query_dates: list[date | None] = []
+        orig_list_trades = journal.list_trades
+        orig_list_events = journal.list_signal_events
+
+        def spy_list_trades(
+            days: int | None = None,
+            mode: str | None = None,
+            trade_date: date | None = None,
+        ) -> list[JournalTradeRecord]:
+            trade_query_dates.append(trade_date)
+            return orig_list_trades(days=days, mode=mode, trade_date=trade_date)
+
+        def spy_list_events(
+            symbol: str | None = None,
+            event_type: str | None = None,
+            trade_date: date | None = None,
+        ) -> list[dict[str, Any]]:
+            event_query_dates.append(trade_date)
+            return orig_list_events(symbol=symbol, event_type=event_type, trade_date=trade_date)
+
+        monkeypatch.setattr(journal, "list_trades", spy_list_trades)
+        monkeypatch.setattr(journal, "list_signal_events", spy_list_events)
+
+        summaries = await run_serve(
+            ["2330"],
+            settings=AppSettings(
+                strategy_mode=StrategyMode.INTRADAY,
+                account_equity=Decimal("1000000"),
+                data_dir=tmp_path,
+            ),
+            rest_client=rest,
+            stream_client=stream,
+            calendar=TWSessionCalendar(),
+            journal=journal,
+            notifier=notifier,
+            once=True,
+            clock=clock,
+            sleep=clock.sleep,
+        )
+
+    assert len(summaries) == 1
+    assert trade_query_dates == [day]
+    assert event_query_dates == [day]
+    eod_payloads = [p for p in notifier.sent if "平倉筆數" in str(p)]
+    assert len(eod_payloads) == 1
+    eod_text = str(eod_payloads[0])
+    assert "77777" not in eod_text
+    assert "PREV_DAY_MARKER" not in eod_text
+    # Only the single 2026-01-05 EOD_FLATTEN trade counts toward the day summary
+    assert "1 筆" in eod_text
+
+
 async def test_run_serve_once_skips_non_trading_day_and_after_close(tmp_path: Path) -> None:
     from stockpulse.scheduler import run_serve
 
