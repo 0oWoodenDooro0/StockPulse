@@ -692,3 +692,29 @@ class TestSwingManagementAndProfileRoll:
         engine = SwingAuctionEngine("2330", _weekly_profile())
         engine.update_stop_price(Decimal("105"))
         assert engine.active_position is None
+
+    def test_move_to_be_waits_until_price_strictly_clears_cost_adjusted_be(self) -> None:
+        engine = self._open_engine(
+            entry_price="57.7",
+            stop_price="57.1",
+            cost_adjusted_be="58.0",
+            target_price="62.0",
+            retest_swing_high="57.7",
+        )
+        # 57.8 and 58.0 break retest_swing_high (57.7) but have not strictly cleared BE (58.0)
+        assert engine.on_15m_bar(_bar(7, 9, 0, "57.7", "57.8", "57.6", "57.8", 200)) == []
+        assert engine.on_15m_bar(_bar(7, 9, 15, "57.8", "58.0", "57.7", "57.9", 200)) == []
+        assert engine.active_position is not None
+        assert engine.active_position.stop_price == Decimal("57.1")
+        assert engine.active_position.moved_to_be is False
+
+        # Rebound/pullback to 57.9 before clearing 58.0 must stay open (no premature stop-out)
+        assert engine.on_15m_bar(_bar(7, 9, 30, "57.9", "58.0", "57.8", "57.9", 200)) == []
+        assert engine.active_position is not None
+
+        # High 58.1 strictly clears cost_adjusted_be (58.0) -> arms protective BE stop at 58.0
+        ev = engine.on_15m_bar(_bar(7, 9, 45, "57.9", "58.1", "57.9", "58.1", 200))
+        assert [e.event_type for e in ev] == [SignalEventType.MOVE_TO_BE]
+        assert ev[0].stop_price == Decimal("58.0")
+        assert engine.active_position.stop_price == Decimal("58.0")
+        assert engine.active_position.moved_to_be is True
