@@ -25,6 +25,9 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen
 
+      - name: Check formatting with ruff
+        run: uv run ruff format --check src tests
+
       - name: Lint with ruff
         run: uv run ruff check src tests
 

@@ -20,9 +20,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_DISCORD_WEBHOOK_RE = re.compile(
-    r"^(?P<prefix>/api(?:/v\d+)?/webhooks/[^/]+/)[^/]+(?P<suffix>/?)$"
-)
+_DISCORD_WEBHOOK_RE = re.compile(r"^(?P<prefix>/api(?:/v\d+)?/webhooks/[^/]+/)[^/]+(?P<suffix>/?)$")
 
 _EVENT_META: dict[SignalEventType, tuple[str, int, str]] = {
     SignalEventType.OUT_OF_BALANCE: (
@@ -344,7 +342,9 @@ class DiscordNotifier:
         color = (
             0xC0392B
             if risk_state.halted or risk_state.realized_pnl < Decimal("0")
-            else 0x2ECC71 if risk_state.realized_pnl > Decimal("0") else 0x3498DB
+            else 0x2ECC71
+            if risk_state.realized_pnl > Decimal("0")
+            else 0x3498DB
         )
         fields = [
             {

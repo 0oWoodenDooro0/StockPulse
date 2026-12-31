@@ -417,9 +417,7 @@ class IntradayRiskEngine:
         risk_budget = self.active_trade_risk_budget(aggressive_profit_roll=aggressive_profit_roll)
         if risk_budget <= _ZERO:
             reason = (
-                "PROFIT_ROLL_EXHAUSTED"
-                if profit_rolling_active
-                else "DAILY_LOSS_LIMIT_EXHAUSTED"
+                "PROFIT_ROLL_EXHAUSTED" if profit_rolling_active else "DAILY_LOSS_LIMIT_EXHAUSTED"
             )
             return SizingDecision(
                 approved=False,

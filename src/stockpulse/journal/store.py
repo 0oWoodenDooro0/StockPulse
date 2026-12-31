@@ -304,9 +304,7 @@ class IntradayJournal:
             starting_equity=Decimal(row["starting_equity"]),
             realized_pnl=Decimal(row["realized_pnl"]),
             open_risk_by_symbol={sym: Decimal(val) for sym, val in raw_open_risk.items()},
-            open_notional_by_symbol={
-                sym: Decimal(val) for sym, val in raw_open_notional.items()
-            },
+            open_notional_by_symbol={sym: Decimal(val) for sym, val in raw_open_notional.items()},
             trades_closed=int(row["trades_closed"]),
             halted=bool(row["halted"]),
             halt_reason=row["halt_reason"],
@@ -547,11 +545,7 @@ class IntradayJournal:
 
         total_dec = Decimal(total_trades)
         profit_factor = None if gross_loss == _ZERO else gross_profit / gross_loss
-        avg_r = (
-            None
-            if not r_values
-            else sum(r_values, _ZERO) / Decimal(len(r_values))
-        )
+        avg_r = None if not r_values else sum(r_values, _ZERO) / Decimal(len(r_values))
 
         return JournalSummary(
             total_trades=total_trades,

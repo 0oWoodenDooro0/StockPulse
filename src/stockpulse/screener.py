@@ -104,9 +104,7 @@ def _evaluate_prior_bars(
     """Build evaluation from strictly prior-day bars after static checks pass."""
     # Anti-leakage: strictly accept bars belonging to prior_trade_date only.
     strict_prior = [
-        bar
-        for bar in prior_bars
-        if bar.timestamp.astimezone(TAIPEI_TZ).date() == prior_trade_date
+        bar for bar in prior_bars if bar.timestamp.astimezone(TAIPEI_TZ).date() == prior_trade_date
     ]
     profile = build_volume_profile_from_bars(strict_prior)
     if profile is None or profile.total_volume <= 0:
@@ -202,18 +200,14 @@ def rank_daily_candidates(
     if max_symbols < 1:
         raise ValueError(f"max_symbols must be >= 1, got {max_symbols}")
 
-    indexed_eligible = [
-        (idx, ev) for idx, ev in enumerate(evaluations) if ev.eligible
-    ]
+    indexed_eligible = [(idx, ev) for idx, ev in enumerate(evaluations) if ev.eligible]
     indexed_eligible.sort(
         key=lambda item: (-item[1].prior_turnover, -item[1].prior_volume, item[0])
     )
     chosen_ordered = [ev.symbol for _, ev in indexed_eligible[:max_symbols]]
     chosen_set = set(chosen_ordered)
 
-    updated = [
-        ev.model_copy(update={"selected": ev.symbol in chosen_set}) for ev in evaluations
-    ]
+    updated = [ev.model_copy(update={"selected": ev.symbol in chosen_set}) for ev in evaluations]
     return DailySelectionResult(
         trade_date=trade_date,
         prior_trade_date=prior_trade_date,

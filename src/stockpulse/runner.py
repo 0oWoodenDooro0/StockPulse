@@ -414,9 +414,7 @@ async def _process_live_trade_step(
         ),
     )
     for bar in completed_bars:
-        bar_events = (
-            engine.on_1m_bar(bar) if bar.timeframe_minutes == 1 else engine.on_5m_bar(bar)
-        )
+        bar_events = engine.on_1m_bar(bar) if bar.timeframe_minutes == 1 else engine.on_5m_bar(bar)
         if bar_events:
             await _process_live_events(bar_events, ctx)
 

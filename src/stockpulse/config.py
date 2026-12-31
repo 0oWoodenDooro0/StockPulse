@@ -96,6 +96,4 @@ class AppSettings(BaseSettings):
     @property
     def candidate_symbol_list(self) -> list[str]:
         """Return deduplicated candidate symbols for daily pre-market screening."""
-        return dedupe_tw_symbols(
-            [raw for raw in self.candidate_symbols.split(",") if raw.strip()]
-        )
+        return dedupe_tw_symbols([raw for raw in self.candidate_symbols.split(",") if raw.strip()])

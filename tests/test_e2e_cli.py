@@ -334,9 +334,7 @@ class _FakeRestClient:
         if symbol in self._errors:
             raise self._errors[symbol]
         source = self._bars_5m.get(symbol, []) if timeframe == 5 else self._bars_1m.get(symbol, [])
-        return [
-            b for b in source if start <= b.timestamp.astimezone(TAIPEI_TZ).date() <= end
-        ]
+        return [b for b in source if start <= b.timestamp.astimezone(TAIPEI_TZ).date() <= end]
 
     def fetch_intraday_candles(self, symbol: str, timeframe: int = 5):
         if symbol in self._errors:
@@ -635,9 +633,7 @@ def test_backtest_runner_daily_loss_halt_blocks_subsequent_entries(tmp_path: Pat
                     _bar(
                         symbol, c0 + timedelta(minutes=3), 1, "104.5", "107", "104.5", "106.5", 60
                     ),
-                    _bar(
-                        symbol, c0 + timedelta(minutes=4), 1, "106.5", "108", "106", "107.5", 60
-                    ),
+                    _bar(symbol, c0 + timedelta(minutes=4), 1, "106.5", "108", "106", "107.5", 60),
                 ]
             )
             bars_5m_list.append(_bar(symbol, c0, 5, "101", "108", "101", "107.5", 225))
@@ -987,12 +983,8 @@ async def test_run_watch_full_flow_direction_lvn_trigger_be_poc_tp(tmp_path: Pat
     # 8) 09:08:20 reaches untouched 2025-12-31 POC (112) -> TAKE_PROFIT_POC
     prints = [
         # 09:00..09:04 impulse with LVN trough at 103..105.5
-        _trade_print(
-            symbol, t0 + timedelta(seconds=10), "101", 20, bid="100.5", ask="101"
-        ),
-        _trade_print(
-            symbol, t0 + timedelta(seconds=20), "102", 20, bid="101.5", ask="102"
-        ),
+        _trade_print(symbol, t0 + timedelta(seconds=10), "101", 20, bid="100.5", ask="101"),
+        _trade_print(symbol, t0 + timedelta(seconds=20), "102", 20, bid="101.5", ask="102"),
         _trade_print(
             symbol, t0 + timedelta(minutes=1, seconds=10), "102", 20, bid="101.5", ask="102"
         ),
@@ -1660,11 +1652,7 @@ def test_cli_dynamic_backtest_shared_summary_table_and_metadata_caveat(
         )
     }
     bars_5m = {"2330": _build_prior_5m_profile_bars("2330", day_prior, center="100")}
-    bars_1m = {
-        "2330": _build_impulse_and_trigger_1m_bars(
-            "2330", day_trade, exit_mode="stop_loss"
-        )
-    }
+    bars_1m = {"2330": _build_impulse_and_trigger_1m_bars("2330", day_trade, exit_mode="stop_loss")}
     fake_rest = _FakeRestClient(meta, bars_5m, bars_1m)
 
     class _CtxFakeRest:
@@ -1787,8 +1775,7 @@ def test_run_dynamic_isolates_meta_failure_and_preserves_zero_lookahead(
 
     # Per-symbol failure is isolated: degraded log, no crash, candidate still listed.
     assert any(
-        "status=DEGRADED dynamic_backtest" in rec.getMessage()
-        and broken in rec.getMessage()
+        "status=DEGRADED dynamic_backtest" in rec.getMessage() and broken in rec.getMessage()
         for rec in caplog.records
     ), "expected DEGRADED isolation log for broken symbol"
     assert report.candidate_symbols == [good, broken, same_day_only]
@@ -1798,6 +1785,3 @@ def test_run_dynamic_isolates_meta_failure_and_preserves_zero_lookahead(
     assert report.per_symbol_trades.get(good, 0) >= 1
     assert same_day_only not in report.per_symbol_trades
     assert broken not in report.per_symbol_trades
-
-
-

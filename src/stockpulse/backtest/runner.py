@@ -572,9 +572,7 @@ class BacktestRunner:
             engine = engines[sym]
             last_close[sym] = bar.close
             last_ts[sym] = bar.timestamp.astimezone(TAIPEI_TZ)
-            events = (
-                engine.on_1m_bar(bar) if bar.timeframe_minutes == 1 else engine.on_5m_bar(bar)
-            )
+            events = engine.on_1m_bar(bar) if bar.timeframe_minutes == 1 else engine.on_5m_bar(bar)
             open_trades[sym] = self._process_events(
                 events=events,
                 day=day,

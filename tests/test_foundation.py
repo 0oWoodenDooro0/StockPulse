@@ -43,17 +43,13 @@ class TestAppSettings:
             check=False,
         )
         if git_proc.returncode == 0:
-            candidates = [
-                repo_root / rel for rel in git_proc.stdout.split("\0") if rel
-            ]
+            candidates = [repo_root / rel for rel in git_proc.stdout.split("\0") if rel]
         else:
             candidates = list(repo_root.rglob("*.y*ml"))
         yaml_files = [
             p
             for p in candidates
-            if ".github" not in p.parts
-            and ".venv" not in p.parts
-            and p not in allowed_infra_yaml
+            if ".github" not in p.parts and ".venv" not in p.parts and p not in allowed_infra_yaml
         ]
         assert yaml_files == []
 
@@ -61,9 +57,9 @@ class TestAppSettings:
         repo_root = Path(__file__).resolve().parents[1]
         dockerfile = (repo_root / "Dockerfile").read_text(encoding="utf-8")
         compose = (repo_root / "docker-compose.yml").read_text(encoding="utf-8")
-        unit = (
-            repo_root / "deploy" / "systemd" / "stockpulse-tw-watch.service"
-        ).read_text(encoding="utf-8")
+        unit = (repo_root / "deploy" / "systemd" / "stockpulse-tw-watch.service").read_text(
+            encoding="utf-8"
+        )
         assert 'ENTRYPOINT ["stockcli"]' in dockerfile
         assert 'CMD ["serve"]' in dockerfile
         assert "restart: unless-stopped" in compose

@@ -247,10 +247,20 @@ class TestOrderflow:
             (Decimal("100.0"), Decimal("100.0"), Decimal("100.5"), None, AggressorSide.SELL),
             (Decimal("99.5"), Decimal("100.0"), Decimal("100.5"), None, AggressorSide.SELL),
             # Mid-quote or missing quotes -> tick rule fallback
-            (Decimal("100.5"), Decimal("100.0"), Decimal("101.0"), Decimal("100.0"),
-             AggressorSide.BUY),
-            (Decimal("100.5"), Decimal("100.0"), Decimal("101.0"), Decimal("101.0"),
-             AggressorSide.SELL),
+            (
+                Decimal("100.5"),
+                Decimal("100.0"),
+                Decimal("101.0"),
+                Decimal("100.0"),
+                AggressorSide.BUY,
+            ),
+            (
+                Decimal("100.5"),
+                Decimal("100.0"),
+                Decimal("101.0"),
+                Decimal("101.0"),
+                AggressorSide.SELL,
+            ),
             (Decimal("100.5"), None, None, Decimal("100.0"), AggressorSide.BUY),
             (Decimal("100.5"), None, None, Decimal("101.0"), AggressorSide.SELL),
             (Decimal("100.5"), None, None, Decimal("100.5"), AggressorSide.NEUTRAL),
@@ -362,13 +372,11 @@ class TestOrderflow:
 
     def test_orderflow_zero_lookahead_perturbation(self) -> None:
         base_trades = [
-            _trade(0, "100.5", 5 + (i % 6), second=i, bid="100.0", ask="100.5")
-            for i in range(35)
+            _trade(0, "100.5", 5 + (i % 6), second=i, bid="100.0", ask="100.5") for i in range(35)
         ]
         # Mutate trades AFTER index 31 drastically
         mutated_trades = list(base_trades[:32]) + [
-            _trade(1, "100.0", 999999, second=i, bid="100.0", ask="100.5")
-            for i in range(3)
+            _trade(1, "100.0", 999999, second=i, bid="100.0", ask="100.5") for i in range(3)
         ]
         t1 = OrderflowTracker("2330")
         t2 = OrderflowTracker("2330")
@@ -452,8 +460,8 @@ def _build_impulse_1m_bars_with_lvn(engine: SymbolAuctionEngine, start_min: int 
     # Bins 102..105 (0.5 ticks): 102.5(high), 103.0(high), 103.5(LVN), 104.0(high), 104.5(high)
     spec = [
         ("102.0", "103.0", "102.0", "103.0", 240),  # 80/tick across 102.0, 102.5, 103.0
-        ("103.0", "103.0", "103.0", "103.0", 60),   # extra on 103.0
-        ("103.5", "103.5", "103.5", "103.5", 5),    # sharp trough (LVN) at 103.5
+        ("103.0", "103.0", "103.0", "103.0", 60),  # extra on 103.0
+        ("103.5", "103.5", "103.5", "103.5", 5),  # sharp trough (LVN) at 103.5
         ("104.0", "105.0", "104.0", "105.0", 240),  # 80/tick across 104.0, 104.5, 105.0
     ]
     for offset, (o, h, lo, c, vol) in enumerate(spec):
@@ -494,9 +502,7 @@ class TestSymbolAuctionEngine:
         assert Decimal("103.5") in engine.active_lvns
 
         # Price pulls back to 103.5 -> LVN_ALERT
-        alert_events = engine.on_trade(
-            _trade(11, "103.5", 8, second=0, bid="103.5", ask="104.0")
-        )
+        alert_events = engine.on_trade(_trade(11, "103.5", 8, second=0, bid="103.5", ask="104.0"))
         assert [e.event_type for e in alert_events] == [SignalEventType.LVN_ALERT]
         assert alert_events[0].lvn_price == Decimal("103.5")
         assert engine.state == EngineState.LVN_ALERT_LONG

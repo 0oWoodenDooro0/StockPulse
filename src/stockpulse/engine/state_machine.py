@@ -163,9 +163,7 @@ class SymbolAuctionEngine:
         self.symbol = normalize_tw_symbol(symbol)
         self.prior_profile = prior_profile
         raw_pocs = [prior_profile.poc] if prior_pocs is None else list(prior_pocs)
-        self.prior_pocs: list[Decimal] = sorted(
-            {round_to_tick(p, "nearest") for p in raw_pocs}
-        )
+        self.prior_pocs: list[Decimal] = sorted({round_to_tick(p, "nearest") for p in raw_pocs})
         self.allow_short = allow_short
         self.can_day_trade = can_day_trade
         self.orderflow_mode = orderflow_mode
@@ -406,9 +404,7 @@ class SymbolAuctionEngine:
             and pos.trailing_stop_price is not None
             and pos.stop_price == pos.trailing_stop_price
         )
-        stop_event_type = (
-            SignalEventType.TRAILING_STOP if is_trail else SignalEventType.STOP_LOSS
-        )
+        stop_event_type = SignalEventType.TRAILING_STOP if is_trail else SignalEventType.STOP_LOSS
         stop_reason = "trailing_stop_hit" if is_trail else "stop_loss_hit"
         has_poc_target = not pos.is_trend_extension and pos.target_poc is not None
 
@@ -701,11 +697,7 @@ class SymbolAuctionEngine:
 
         events: list[SignalEvent] = []
         if self.state in (EngineState.IMBALANCE_LONG, EngineState.IMBALANCE_SHORT):
-            side = (
-                TradeSide.LONG
-                if self.state == EngineState.IMBALANCE_LONG
-                else TradeSide.SHORT
-            )
+            side = TradeSide.LONG if self.state == EngineState.IMBALANCE_LONG else TradeSide.SHORT
             sweep_low = (
                 min(self._last_imbalance_price, trade.price)
                 if self._last_imbalance_price is not None
@@ -730,9 +722,7 @@ class SymbolAuctionEngine:
 
         if self.state in (EngineState.LVN_ALERT_LONG, EngineState.LVN_ALERT_SHORT):
             alert_side = (
-                TradeSide.LONG
-                if self.state == EngineState.LVN_ALERT_LONG
-                else TradeSide.SHORT
+                TradeSide.LONG if self.state == EngineState.LVN_ALERT_LONG else TradeSide.SHORT
             )
             self._record_lvn_retest_trade(alert_side, trade, big_trade)
 
@@ -761,14 +751,8 @@ class SymbolAuctionEngine:
 
         events: list[SignalEvent] = []
         if self.state in (EngineState.IMBALANCE_LONG, EngineState.IMBALANCE_SHORT):
-            side = (
-                TradeSide.LONG
-                if self.state == EngineState.IMBALANCE_LONG
-                else TradeSide.SHORT
-            )
-            lvn = self._find_nearby_lvn(
-                bar.low, bar.high, side=side, bar_start=bar.timestamp
-            )
+            side = TradeSide.LONG if self.state == EngineState.IMBALANCE_LONG else TradeSide.SHORT
+            lvn = self._find_nearby_lvn(bar.low, bar.high, side=side, bar_start=bar.timestamp)
             if lvn is not None:
                 events.append(self._emit_lvn_alert(bar.timestamp, side, bar.close, lvn))
             else:
@@ -780,9 +764,7 @@ class SymbolAuctionEngine:
             and self.active_lvn is not None
         ):
             alert_side = (
-                TradeSide.LONG
-                if self.state == EngineState.LVN_ALERT_LONG
-                else TradeSide.SHORT
+                TradeSide.LONG if self.state == EngineState.LVN_ALERT_LONG else TradeSide.SHORT
             )
             entry_event = self._evaluate_lvn_retest_1m_bar(
                 alert_side, bar, bar_big_trade, bar_delta
