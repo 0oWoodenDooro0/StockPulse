@@ -29,7 +29,7 @@ The directional price move launching out of Balance from its origin bar at the V
 _Avoid_: Breakout leg, rally wave
 
 **Low Volume Node (LVN)**:
-An objective local volume trough strictly inside an Impulse Volume Profile whose bin volume lies at or below the lower quartile (`Q1`) of active bins, marking the expected Break-and-Retest reaction location.
+An objective local volume trough strictly inside an Impulse Volume Profile whose bin volume lies at or below the lower quartile (`Q1`) of active bins, marking the expected Break-and-Retest reaction location (defaulting to exact tick touch/cross after strict pro-trend clearance beyond the LVN band).
 _Avoid_: Volume gap, support/resistance zone
 
 ## Orderflow & Leading Information

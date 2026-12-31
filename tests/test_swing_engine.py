@@ -718,3 +718,90 @@ class TestSwingManagementAndProfileRoll:
         assert ev[0].stop_price == Decimal("58.0")
         assert engine.active_position.stop_price == Decimal("58.0")
         assert engine.active_position.moved_to_be is True
+
+    def test_lvn_retest_default_exact_touch_rejects_narrow_range_non_touch(self) -> None:
+        """Default SwingAuctionEngine uses exact LVN touch (lvn_proximity_ticks=0)."""
+        engine = SwingAuctionEngine(
+            "2891",
+            _weekly_profile(val="57.0", poc="57.5", vah="58.0"),
+            orderflow_mode=OrderflowMode.BAR_PROXY,
+        )
+        assert engine.lvn_proximity_ticks == 0
+        _seed_bar_proxy_history(engine)
+
+        # Build narrow-range 6-tick impulse 58.0 -> 58.6 with sharp LVN at 58.3
+        engine.on_15m_bar(_bar(7, 10, 0, "58.0", "58.2", "58.0", "58.2", 300))
+        engine.on_15m_bar(_bar(7, 10, 15, "58.3", "58.3", "58.3", "58.3", 5))
+        engine.on_15m_bar(_bar(7, 10, 30, "58.4", "58.6", "58.4", "58.5", 300))
+        out = engine.on_60m_bar(_bar(7, 10, 0, "58.0", "58.6", "58.0", "58.5", 605, timeframe=60))
+        assert [e.event_type for e in out] == [SignalEventType.OUT_OF_BALANCE]
+        assert Decimal("58.3") in engine.active_lvns
+
+        # 15m bars hovering 1-2 ticks above LVN (58.4, 58.5) must NOT trigger LVN_ALERT
+        assert engine.on_15m_bar(_bar(7, 11, 0, "58.5", "58.6", "58.4", "58.5", 100)) == []
+        assert engine.state is EngineState.IMBALANCE_LONG
+
+        # Exact touch to 58.3 triggers LVN_ALERT
+        ev = engine.on_15m_bar(_bar(7, 11, 15, "58.5", "58.5", "58.3", "58.4", 100))
+        assert [e.event_type for e in ev] == [SignalEventType.LVN_ALERT]
+        assert ev[0].lvn_price == Decimal("58.3")
+        assert engine.state is EngineState.LVN_ALERT_LONG
+
+    def test_lvn_retest_requires_clearance_on_close_overlap_and_midbar_trade_arming(self) -> None:
+        """Swing LVN must clear strictly above band before retest; mid-bar arming stays isolated."""
+        # 1) Explicit proximity=2 where 60m breakout closes inside [lvn-2t, lvn+2t]
+        eng_p2 = SwingAuctionEngine(
+            "2891",
+            _weekly_profile(val="57.0", poc="57.5", vah="58.0"),
+            orderflow_mode=OrderflowMode.TICK_AGGRESSOR,
+            lvn_proximity_ticks=2,
+        )
+        for sec in range(32):
+            eng_p2.on_trade(_trade(7, 9, sec % 30, "58.1", 10 + (sec % 3), second=sec, ask="58.1"))
+        eng_p2.on_15m_bar(_bar(7, 10, 0, "58.0", "58.2", "58.0", "58.2", 300))
+        eng_p2.on_15m_bar(_bar(7, 10, 15, "58.3", "58.3", "58.3", "58.3", 5))
+        eng_p2.on_15m_bar(_bar(7, 10, 30, "58.4", "58.6", "58.4", "58.5", 300))
+        # Breakout closes at 58.5 == upper(58.3, prox=2) -> NOT strictly > 58.5 -> not armed
+        out = eng_p2.on_60m_bar(_bar(7, 10, 0, "58.0", "58.6", "58.0", "58.5", 605, timeframe=60))
+        assert [e.event_type for e in out] == [SignalEventType.OUT_OF_BALANCE]
+        assert Decimal("58.3") in eng_p2.active_lvns
+
+        # Same-price print 58.5 and 58.4 cannot immediately trigger LVN_ALERT
+        assert eng_p2.on_trade(_trade(7, 11, 0, "58.5", 10, second=0, ask="58.5")) == []
+        assert eng_p2.on_trade(_trade(7, 11, 0, "58.4", 10, second=5, bid="58.4")) == []
+        # Strictly clear above upper=58.5 (at 58.6) arms 58.3 without alerting
+        assert eng_p2.on_trade(_trade(7, 11, 0, "58.6", 10, second=10, ask="58.6")) == []
+        assert eng_p2.state is EngineState.IMBALANCE_LONG
+        # Subsequent pullback to 58.5 triggers LVN_ALERT
+        ev_p2 = eng_p2.on_trade(_trade(7, 11, 0, "58.5", 10, second=20, bid="58.5"))
+        assert [e.event_type for e in ev_p2] == [SignalEventType.LVN_ALERT]
+        assert ev_p2[0].lvn_price == Decimal("58.3")
+
+        # 2) Default prox=0: breakout closes directly ON LVN=58.3; mid-bar trade arms at 11:05,
+        #    so completed 11:00 15m bar (with earlier low=58.3 at 11:01) must NOT falsely alert.
+        eng_mid = SwingAuctionEngine(
+            "2891",
+            _weekly_profile(val="57.0", poc="57.5", vah="58.0"),
+            orderflow_mode=OrderflowMode.TICK_AGGRESSOR,
+        )
+        for sec in range(32):
+            eng_mid.on_trade(_trade(7, 9, sec % 30, "58.1", 10 + (sec % 3), second=sec, ask="58.1"))
+        eng_mid.on_15m_bar(_bar(7, 10, 0, "58.0", "58.2", "58.0", "58.2", 300))
+        eng_mid.on_15m_bar(_bar(7, 10, 15, "58.3", "58.3", "58.3", "58.3", 5))
+        eng_mid.on_15m_bar(_bar(7, 10, 30, "58.4", "58.6", "58.4", "58.5", 300))
+        out_m = eng_mid.on_60m_bar(
+            _bar(7, 10, 0, "58.0", "58.6", "58.0", "58.3", 605, timeframe=60)
+        )
+        assert [e.event_type for e in out_m] == [SignalEventType.OUT_OF_BALANCE]
+        assert Decimal("58.3") in eng_mid.active_lvns
+
+        assert eng_mid.on_trade(_trade(7, 11, 1, "58.3", 10, second=0, bid="58.3")) == []
+        assert eng_mid.on_trade(_trade(7, 11, 5, "58.5", 10, second=0, ask="58.5")) == []
+        assert eng_mid.on_trade(_trade(7, 11, 14, "58.5", 10, second=0, ask="58.5")) == []
+        # 11:00 15m bar spans 11:00..11:15; low=58.3 happened before 11:05 arming -> NO alert
+        assert eng_mid.on_15m_bar(_bar(7, 11, 0, "58.3", "58.5", "58.3", "58.5", 30)) == []
+        assert eng_mid.state is EngineState.IMBALANCE_LONG
+        # Live tick-sweep gap from 58.5 -> 58.2 crosses armed LVN=58.3 -> LVN_ALERT
+        gap_ev = eng_mid.on_trade(_trade(7, 11, 16, "58.2", 10, second=0, bid="58.2"))
+        assert [e.event_type for e in gap_ev] == [SignalEventType.LVN_ALERT]
+        assert gap_ev[0].lvn_price == Decimal("58.3")

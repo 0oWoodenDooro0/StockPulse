@@ -66,7 +66,7 @@ class SwingAuctionEngine:
         prior_pocs: Sequence[Decimal] | None = None,
         *,
         orderflow_mode: OrderflowMode = OrderflowMode.TICK_AGGRESSOR,
-        lvn_proximity_ticks: int = 2,
+        lvn_proximity_ticks: int = 0,
     ) -> None:
         self.symbol = normalize_tw_symbol(symbol)
         self.weekly_profile = weekly_profile
@@ -98,6 +98,8 @@ class SwingAuctionEngine:
         self._swing_low: Decimal | None = None
 
         # Retest tracking state
+        self._armed_lvns: dict[Decimal, datetime | None] = {}
+        self._last_imbalance_price: Decimal | None = None
         self._retest_delta_acc: int = 0
         self._retest_counter_flow_seen: bool = False
         self._retest_big_trade: BigTradeEvent | None = None
@@ -354,6 +356,8 @@ class SwingAuctionEngine:
 
     def _reset_retest_state(self) -> None:
         self.active_lvn = None
+        self._armed_lvns.clear()
+        self._last_imbalance_price = None
         self._retest_delta_acc = 0
         self._retest_counter_flow_seen = False
         self._retest_big_trade = None
@@ -389,10 +393,41 @@ class SwingAuctionEngine:
             return True, None
         return False, ahead_target
 
-    def _find_nearby_lvn(self, low: Decimal, high: Decimal) -> Decimal | None:
+    def _lvn_band(self, lvn: Decimal) -> tuple[Decimal, Decimal]:
+        return (
+            _safe_step_down(lvn, self.lvn_proximity_ticks),
+            step_ticks(lvn, self.lvn_proximity_ticks),
+        )
+
+    def _arm_cleared_lvns(
+        self,
+        high: Decimal,
+        *,
+        armed_at: datetime | None,
+    ) -> None:
+        """Arm active LVNs that price has strictly cleared above on the pro-trend side."""
         for lvn in self.active_lvns:
-            lower = _safe_step_down(lvn, self.lvn_proximity_ticks)
-            upper = step_ticks(lvn, self.lvn_proximity_ticks)
+            if lvn in self._armed_lvns:
+                continue
+            _, upper = self._lvn_band(lvn)
+            if high > upper:
+                self._armed_lvns[lvn] = armed_at
+
+    def _find_nearby_lvn(
+        self,
+        low: Decimal,
+        high: Decimal,
+        *,
+        bar_start: datetime | None = None,
+    ) -> Decimal | None:
+        bar_start_tw = _to_taipei(bar_start) if bar_start is not None else None
+        for lvn in self.active_lvns:
+            if lvn not in self._armed_lvns:
+                continue
+            armed_at = self._armed_lvns[lvn]
+            if bar_start_tw is not None and armed_at is not None and bar_start_tw < armed_at:
+                continue
+            lower, upper = self._lvn_band(lvn)
             if low <= upper and high >= lower:
                 return lvn
         return None
@@ -449,9 +484,22 @@ class SwingAuctionEngine:
 
         events: list[SignalEvent] = []
         if self.state == EngineState.IMBALANCE_LONG:
-            lvn = self._find_nearby_lvn(trade.price, trade.price)
+            sweep_low = (
+                min(self._last_imbalance_price, trade.price)
+                if self._last_imbalance_price is not None
+                else trade.price
+            )
+            sweep_high = (
+                max(self._last_imbalance_price, trade.price)
+                if self._last_imbalance_price is not None
+                else trade.price
+            )
+            lvn = self._find_nearby_lvn(sweep_low, sweep_high)
             if lvn is not None:
                 events.append(self._emit_lvn_alert(trade.timestamp, trade.price, lvn))
+            else:
+                self._arm_cleared_lvns(trade.price, armed_at=_to_taipei(trade.timestamp))
+                self._last_imbalance_price = trade.price
 
         if self.state == EngineState.LVN_ALERT_LONG:
             agg = self._tick_tracker.last_aggressor
@@ -485,9 +533,12 @@ class SwingAuctionEngine:
 
         events: list[SignalEvent] = []
         if self.state == EngineState.IMBALANCE_LONG:
-            lvn = self._find_nearby_lvn(bar.low, bar.high)
+            lvn = self._find_nearby_lvn(bar.low, bar.high, bar_start=bar.timestamp)
             if lvn is not None:
                 events.append(self._emit_lvn_alert(bar.timestamp, bar.close, lvn))
+            else:
+                self._arm_cleared_lvns(bar.high, armed_at=None)
+                self._last_imbalance_price = bar.close
 
         if self.state == EngineState.LVN_ALERT_LONG and self.active_lvn is not None:
             if self.orderflow_mode == OrderflowMode.BAR_PROXY:
@@ -589,6 +640,9 @@ class SwingAuctionEngine:
             self.impulse_origin = min(bar.low, self.weekly_profile.vah)
             self.impulse_extreme = bar.high
             self._recompute_impulse_lvns()
+            self._armed_lvns.clear()
+            self._last_imbalance_price = bar.close
+            self._arm_cleared_lvns(bar.close, armed_at=None)
             is_ext, target_poc = self._is_trend_extension(bar.close)
             return [
                 SignalEvent(
@@ -614,6 +668,9 @@ class SwingAuctionEngine:
             )
             if self.state == EngineState.IMBALANCE_LONG:
                 self._recompute_impulse_lvns()
+                active_set = set(self.active_lvns)
+                self._armed_lvns = {k: v for k, v in self._armed_lvns.items() if k in active_set}
+                self._arm_cleared_lvns(bar.close, armed_at=None)
             return []
 
         return []

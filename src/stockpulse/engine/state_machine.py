@@ -116,7 +116,7 @@ class SymbolAuctionEngine:
         allow_short: bool = True,
         can_day_trade: bool = True,
         orderflow_mode: OrderflowMode = OrderflowMode.TICK_AGGRESSOR,
-        lvn_proximity_ticks: int = 2,
+        lvn_proximity_ticks: int = 0,
     ) -> None:
         self.symbol = normalize_tw_symbol(symbol)
         self.prior_profile = prior_profile
@@ -148,6 +148,8 @@ class SymbolAuctionEngine:
         self._impulse_start_ts: datetime | None = None
 
         # Retest tracking state
+        self._armed_lvns: dict[Decimal, datetime | None] = {}
+        self._last_imbalance_price: Decimal | None = None
         self._retest_delta_acc: int = 0
         self._retest_counter_flow_seen: bool = False
         self._retest_extreme: Decimal | None = None
@@ -224,6 +226,8 @@ class SymbolAuctionEngine:
 
     def _reset_retest_state(self) -> None:
         self.active_lvn = None
+        self._armed_lvns.clear()
+        self._last_imbalance_price = None
         self._retest_delta_acc = 0
         self._retest_counter_flow_seen = False
         self._retest_extreme = None
@@ -263,10 +267,47 @@ class SymbolAuctionEngine:
             return True, None
         return False, ahead_poc
 
-    def _find_nearby_lvn(self, low: Decimal, high: Decimal) -> Decimal | None:
+    def _lvn_band(self, lvn: Decimal) -> tuple[Decimal, Decimal]:
+        return (
+            _safe_step_down(lvn, self.lvn_proximity_ticks),
+            step_ticks(lvn, self.lvn_proximity_ticks),
+        )
+
+    def _arm_cleared_lvns(
+        self,
+        side: TradeSide,
+        low: Decimal,
+        high: Decimal,
+        *,
+        armed_at: datetime | None,
+    ) -> None:
+        """Arm active LVNs that price has strictly cleared past on the pro-trend side."""
         for lvn in self.active_lvns:
-            lower = _safe_step_down(lvn, self.lvn_proximity_ticks)
-            upper = step_ticks(lvn, self.lvn_proximity_ticks)
+            if lvn in self._armed_lvns:
+                continue
+            lower, upper = self._lvn_band(lvn)
+            if (side == TradeSide.LONG and high > upper) or (
+                side == TradeSide.SHORT and low < lower
+            ):
+                self._armed_lvns[lvn] = armed_at
+
+    def _find_nearby_lvn(
+        self,
+        low: Decimal,
+        high: Decimal,
+        *,
+        side: TradeSide,
+        bar_start: datetime | None = None,
+    ) -> Decimal | None:
+        bar_start_tw = _to_taipei(bar_start) if bar_start is not None else None
+        candidates = self.active_lvns if side == TradeSide.LONG else reversed(self.active_lvns)
+        for lvn in candidates:
+            if lvn not in self._armed_lvns:
+                continue
+            armed_at = self._armed_lvns[lvn]
+            if bar_start_tw is not None and armed_at is not None and bar_start_tw < armed_at:
+                continue
+            lower, upper = self._lvn_band(lvn)
             if low <= upper and high >= lower:
                 return lvn
         return None
@@ -510,18 +551,33 @@ class SymbolAuctionEngine:
             )
 
         events: list[SignalEvent] = []
-        if self.state == EngineState.IMBALANCE_LONG:
-            lvn = self._find_nearby_lvn(trade.price, trade.price)
+        if self.state in (EngineState.IMBALANCE_LONG, EngineState.IMBALANCE_SHORT):
+            side = (
+                TradeSide.LONG
+                if self.state == EngineState.IMBALANCE_LONG
+                else TradeSide.SHORT
+            )
+            sweep_low = (
+                min(self._last_imbalance_price, trade.price)
+                if self._last_imbalance_price is not None
+                else trade.price
+            )
+            sweep_high = (
+                max(self._last_imbalance_price, trade.price)
+                if self._last_imbalance_price is not None
+                else trade.price
+            )
+            lvn = self._find_nearby_lvn(sweep_low, sweep_high, side=side)
             if lvn is not None:
-                events.append(
-                    self._emit_lvn_alert(trade.timestamp, TradeSide.LONG, trade.price, lvn)
+                events.append(self._emit_lvn_alert(trade.timestamp, side, trade.price, lvn))
+            else:
+                self._arm_cleared_lvns(
+                    side,
+                    trade.price,
+                    trade.price,
+                    armed_at=_to_taipei(trade.timestamp),
                 )
-        elif self.state == EngineState.IMBALANCE_SHORT:
-            lvn = self._find_nearby_lvn(trade.price, trade.price)
-            if lvn is not None:
-                events.append(
-                    self._emit_lvn_alert(trade.timestamp, TradeSide.SHORT, trade.price, lvn)
-                )
+                self._last_imbalance_price = trade.price
 
         if self.state == EngineState.LVN_ALERT_LONG:
             self._retest_extreme = (
@@ -585,14 +641,20 @@ class SymbolAuctionEngine:
             return events
 
         events: list[SignalEvent] = []
-        if self.state == EngineState.IMBALANCE_LONG:
-            lvn = self._find_nearby_lvn(bar.low, bar.high)
+        if self.state in (EngineState.IMBALANCE_LONG, EngineState.IMBALANCE_SHORT):
+            side = (
+                TradeSide.LONG
+                if self.state == EngineState.IMBALANCE_LONG
+                else TradeSide.SHORT
+            )
+            lvn = self._find_nearby_lvn(
+                bar.low, bar.high, side=side, bar_start=bar.timestamp
+            )
             if lvn is not None:
-                events.append(self._emit_lvn_alert(bar.timestamp, TradeSide.LONG, bar.close, lvn))
-        elif self.state == EngineState.IMBALANCE_SHORT:
-            lvn = self._find_nearby_lvn(bar.low, bar.high)
-            if lvn is not None:
-                events.append(self._emit_lvn_alert(bar.timestamp, TradeSide.SHORT, bar.close, lvn))
+                events.append(self._emit_lvn_alert(bar.timestamp, side, bar.close, lvn))
+            else:
+                self._arm_cleared_lvns(side, bar.low, bar.high, armed_at=None)
+                self._last_imbalance_price = bar.close
 
         if self.state == EngineState.LVN_ALERT_LONG and self.active_lvn is not None:
             self._retest_extreme = (
@@ -734,6 +796,9 @@ class SymbolAuctionEngine:
                 self.impulse_origin = min(bar.low, self.prior_profile.vah)
                 self.impulse_extreme = bar.high
                 self._recompute_impulse_lvns()
+                self._armed_lvns.clear()
+                self._last_imbalance_price = bar.close
+                self._arm_cleared_lvns(TradeSide.LONG, bar.close, bar.close, armed_at=None)
                 is_ext, target_poc = self._is_trend_extension(TradeSide.LONG, bar.close)
                 events.append(
                     SignalEvent(
@@ -760,6 +825,9 @@ class SymbolAuctionEngine:
                 self.impulse_origin = max(bar.high, self.prior_profile.val)
                 self.impulse_extreme = bar.low
                 self._recompute_impulse_lvns()
+                self._armed_lvns.clear()
+                self._last_imbalance_price = bar.close
+                self._arm_cleared_lvns(TradeSide.SHORT, bar.close, bar.close, armed_at=None)
                 is_ext, target_poc = self._is_trend_extension(TradeSide.SHORT, bar.close)
                 events.append(
                     SignalEvent(
@@ -785,6 +853,10 @@ class SymbolAuctionEngine:
                 bar.high if self.impulse_extreme is None else max(self.impulse_extreme, bar.high)
             )
             self._recompute_impulse_lvns()
+            if self.state == EngineState.IMBALANCE_LONG:
+                active_set = set(self.active_lvns)
+                self._armed_lvns = {k: v for k, v in self._armed_lvns.items() if k in active_set}
+                self._arm_cleared_lvns(TradeSide.LONG, bar.close, bar.close, armed_at=None)
             return events
 
         if self.state in (EngineState.IMBALANCE_SHORT, EngineState.LVN_ALERT_SHORT):
@@ -795,6 +867,10 @@ class SymbolAuctionEngine:
                 bar.low if self.impulse_extreme is None else min(self.impulse_extreme, bar.low)
             )
             self._recompute_impulse_lvns()
+            if self.state == EngineState.IMBALANCE_SHORT:
+                active_set = set(self.active_lvns)
+                self._armed_lvns = {k: v for k, v in self._armed_lvns.items() if k in active_set}
+                self._arm_cleared_lvns(TradeSide.SHORT, bar.close, bar.close, armed_at=None)
             return events
 
         return events

@@ -1180,3 +1180,155 @@ class TestSymbolAuctionEngine:
         tp_gap = eng_tp_gap.on_1m_bar(_bar(20, "55.5", "58.5", "55.4", "58.4", 50))
         assert [e.event_type for e in tp_gap] == [SignalEventType.TAKE_PROFIT_POC]
         assert tp_gap[0].price == Decimal("55.5")
+
+    def test_lvn_retest_default_exact_touch_eliminates_narrow_range_2891_false_alert(self) -> None:
+        """Issue #39 regression: 2891 narrow-range 6-tick impulse must not alert at 58.0/58.1."""
+        prior = _make_prior_profile("58.1", "58.3", "58.7")
+        engine = SymbolAuctionEngine(
+            symbol="2891",
+            prior_profile=prior,
+            allow_short=True,
+            can_day_trade=True,
+            orderflow_mode=OrderflowMode.TICK_AGGRESSOR,
+        )
+        assert engine.lvn_proximity_ticks == 0
+
+        # Seed negative CVD baseline (sell prints) + 1m impulse bars creating Q1 LVN at 58.2
+        for sec in range(30):
+            engine.on_trade(_trade(0, "58.3", 20, second=sec, bid="58.3", ask="58.4"))
+        # Bins 57.8..58.4: high vol on 58.3, 58.1, 58.0, 57.9; sharp trough on 58.2
+        engine.on_1m_bar(_bar(0, "58.3", "58.4", "58.3", "58.3", 200))
+        engine.on_1m_bar(_bar(1, "58.2", "58.2", "58.2", "58.2", 5))
+        engine.on_1m_bar(_bar(2, "58.1", "58.1", "57.8", "58.0", 400))
+
+        # 09:00 5m bar breaks below VAL=58.1 with negative CVD -> OUT_OF_BALANCE SHORT, LVN=58.2
+        ev_oob = engine.on_5m_bar(_bar(0, "58.2", "58.4", "57.8", "58.0", 605, timeframe=5))
+        assert [e.event_type for e in ev_oob] == [SignalEventType.OUT_OF_BALANCE]
+        assert ev_oob[0].side == TradeSide.SHORT
+        assert Decimal("58.2") in engine.active_lvns
+
+        # Same-millisecond 58.0 print, 58.1 tick, and 57.7-58.0 sideways chop must NOT alert
+        assert engine.on_trade(_trade(5, "58.0", 10, second=0, bid="58.0", ask="58.1")) == []
+        assert engine.on_trade(_trade(5, "58.1", 10, second=5, bid="58.0", ask="58.1")) == []
+        assert engine.on_1m_bar(_bar(5, "58.0", "58.1", "57.9", "58.0", 100)) == []
+        assert engine.on_trade(_trade(6, "57.7", 10, second=1, bid="57.7", ask="57.8")) == []
+        assert engine.on_trade(_trade(6, "58.0", 10, second=10, bid="57.9", ask="58.0")) == []
+        assert engine.state == EngineState.IMBALANCE_SHORT
+
+        # Exact retest to 58.2 DOES trigger LVN_ALERT
+        alert_ev = engine.on_trade(_trade(7, "58.2", 10, second=0, bid="58.1", ask="58.2"))
+        assert [e.event_type for e in alert_ev] == [SignalEventType.LVN_ALERT]
+        assert alert_ev[0].lvn_price == Decimal("58.2")
+        assert engine.state == EngineState.LVN_ALERT_SHORT
+
+    def test_lvn_retest_requires_clearance_before_retest_on_close_overlap_and_override(
+        self,
+    ) -> None:
+        """Breakout closing inside LVN band (prox=0 or explicit prox=2) cannot immediately alert."""
+        prior = _make_prior_profile("58.1", "58.3", "58.7")
+
+        # Case 1: explicit lvn_proximity_ticks=2 where breakout closes at 58.0 == lower(58.2)
+        eng_p2 = SymbolAuctionEngine(
+            symbol="2891",
+            prior_profile=prior,
+            allow_short=True,
+            can_day_trade=True,
+            orderflow_mode=OrderflowMode.TICK_AGGRESSOR,
+            lvn_proximity_ticks=2,
+        )
+        for sec in range(30):
+            eng_p2.on_trade(_trade(0, "58.3", 20, second=sec, bid="58.3", ask="58.4"))
+        eng_p2.on_1m_bar(_bar(0, "58.3", "58.4", "58.3", "58.3", 200))
+        eng_p2.on_1m_bar(_bar(1, "58.2", "58.2", "58.2", "58.2", 5))
+        eng_p2.on_1m_bar(_bar(2, "58.1", "58.1", "57.8", "58.0", 400))
+        ev_oob = eng_p2.on_5m_bar(_bar(0, "58.2", "58.4", "57.8", "58.0", 605, timeframe=5))
+        assert [e.event_type for e in ev_oob] == [SignalEventType.OUT_OF_BALANCE]
+        assert Decimal("58.2") in eng_p2.active_lvns
+
+        # Same-print 58.0 and 58.1 must NOT trigger because price never cleared strictly < 58.0
+        assert eng_p2.on_trade(_trade(5, "58.0", 10, second=0, bid="58.0", ask="58.1")) == []
+        assert eng_p2.on_trade(_trade(5, "58.1", 10, second=5, bid="58.0", ask="58.1")) == []
+        # Strictly clear below lower(58.2) = 58.0 -> arms 58.2, still no alert on the arming print
+        assert eng_p2.on_trade(_trade(5, "57.9", 10, second=10, bid="57.9", ask="58.0")) == []
+        assert eng_p2.state == EngineState.IMBALANCE_SHORT
+        # Subsequent retrace back into [58.0, 58.4] triggers LVN_ALERT
+        alert_p2 = eng_p2.on_trade(_trade(5, "58.0", 10, second=20, bid="57.9", ask="58.0"))
+        assert [e.event_type for e in alert_p2] == [SignalEventType.LVN_ALERT]
+        assert alert_p2[0].lvn_price == Decimal("58.2")
+
+        # Case 2: default prox=0 where breakout closes directly ON the LVN (103.5) in BAR_PROXY
+        prior_long = _make_prior_profile("99.0", "100.5", "102.0")
+        eng_p0 = SymbolAuctionEngine(
+            symbol="2330",
+            prior_profile=prior_long,
+            orderflow_mode=OrderflowMode.BAR_PROXY,
+        )
+        eng_p0.on_1m_bar(_bar(0, "102.0", "103.0", "102.0", "103.0", 300))
+        eng_p0.on_1m_bar(_bar(1, "103.5", "103.5", "103.5", "103.5", 5))
+        eng_p0.on_1m_bar(_bar(2, "104.0", "105.0", "104.0", "104.5", 300))
+        ev_long = eng_p0.on_5m_bar(_bar(0, "102.0", "105.0", "102.0", "103.5", 605, timeframe=5))
+        assert [e.event_type for e in ev_long] == [SignalEventType.OUT_OF_BALANCE]
+        assert Decimal("103.5") in eng_p0.active_lvns
+
+        # Bar touching 103.5 without prior clearance strictly > 103.5 cannot alert (even if bar
+        # also prints high 104.0 — zero intrabar order assumption!)
+        assert eng_p0.on_1m_bar(_bar(5, "103.5", "104.0", "103.5", "104.0", 50)) == []
+        assert eng_p0.state == EngineState.IMBALANCE_LONG
+        # Bar 5 armed 103.5 (high 104.0 > 103.5); bar 6 retracing to 103.5 triggers LVN_ALERT
+        alert_p0 = eng_p0.on_1m_bar(_bar(6, "104.0", "104.0", "103.5", "103.5", 50))
+        assert [e.event_type for e in alert_p0] == [SignalEventType.LVN_ALERT]
+        assert alert_p0[0].lvn_price == Decimal("103.5")
+
+    def test_lvn_retest_tick_sweep_cross_and_no_midbar_prearm_false_alert(self) -> None:
+        """Live tick gap across armed LVN triggers alert; mid-bar arming does not leak to bar."""
+        prior = _make_prior_profile("58.1", "58.3", "58.7")
+
+        # 1) Tick-sweep across armed LVN (58.1 -> 58.3 skips 58.2) still triggers LVN_ALERT
+        eng_gap = SymbolAuctionEngine(
+            symbol="2891",
+            prior_profile=prior,
+            allow_short=True,
+            can_day_trade=True,
+            orderflow_mode=OrderflowMode.TICK_AGGRESSOR,
+        )
+        for sec in range(30):
+            eng_gap.on_trade(_trade(0, "58.3", 20, second=sec, bid="58.3", ask="58.4"))
+        eng_gap.on_1m_bar(_bar(0, "58.3", "58.4", "58.3", "58.3", 200))
+        eng_gap.on_1m_bar(_bar(1, "58.2", "58.2", "58.2", "58.2", 5))
+        eng_gap.on_1m_bar(_bar(2, "58.1", "58.1", "57.8", "58.0", 400))
+        eng_gap.on_5m_bar(_bar(0, "58.2", "58.4", "57.8", "58.0", 605, timeframe=5))
+        assert eng_gap.on_trade(_trade(5, "58.1", 10, second=1, bid="58.0", ask="58.1")) == []
+        gap_ev = eng_gap.on_trade(_trade(5, "58.3", 10, second=2, bid="58.2", ask="58.3"))
+        assert [e.event_type for e in gap_ev] == [SignalEventType.LVN_ALERT]
+        assert gap_ev[0].lvn_price == Decimal("58.2")
+
+        # 2) In-progress 1m bar whose earlier print sat at LVN before a mid-bar trade armed it
+        #    must NOT trigger LVN_ALERT when that 1m bar closes.
+        prior_exact = _make_prior_profile("58.3", "58.5", "58.8")
+        eng_mid = SymbolAuctionEngine(
+            symbol="2891",
+            prior_profile=prior_exact,
+            allow_short=True,
+            can_day_trade=True,
+            orderflow_mode=OrderflowMode.TICK_AGGRESSOR,
+        )
+        for sec in range(30):
+            eng_mid.on_trade(_trade(0, "58.4", 20, second=sec, bid="58.4", ask="58.5"))
+        eng_mid.on_1m_bar(_bar(0, "58.3", "58.5", "58.3", "58.3", 200))
+        eng_mid.on_1m_bar(_bar(1, "58.2", "58.2", "58.2", "58.2", 5))
+        eng_mid.on_1m_bar(_bar(2, "58.1", "58.1", "57.8", "58.0", 400))
+        ev_oob = eng_mid.on_5m_bar(_bar(0, "58.4", "58.5", "57.8", "58.2", 605, timeframe=5))
+        assert [e.event_type for e in ev_oob] == [SignalEventType.OUT_OF_BALANCE]
+        assert Decimal("58.2") in eng_mid.active_lvns
+
+        # Minute 5: opens at 58.2 (not armed), drops to 58.0 at :30 (arms 58.2), closes at 58.0
+        assert eng_mid.on_trade(_trade(5, "58.2", 10, second=1, bid="58.1", ask="58.2")) == []
+        assert eng_mid.on_trade(_trade(5, "58.0", 10, second=30, bid="58.0", ask="58.1")) == []
+        assert eng_mid.on_trade(_trade(5, "58.0", 10, second=55, bid="58.0", ask="58.1")) == []
+        # Completed minute-5 1m bar has high=58.2 from :01, BEFORE arming at :30 -> must NOT alert
+        assert eng_mid.on_1m_bar(_bar(5, "58.2", "58.2", "58.0", "58.0", 30)) == []
+        assert eng_mid.state == EngineState.IMBALANCE_SHORT
+        # Minute-6 1m bar genuinely retracing to 58.2 DOES alert
+        ev_m6 = eng_mid.on_1m_bar(_bar(6, "58.0", "58.2", "58.0", "58.1", 30))
+        assert [e.event_type for e in ev_m6] == [SignalEventType.LVN_ALERT]
+        assert ev_m6[0].lvn_price == Decimal("58.2")

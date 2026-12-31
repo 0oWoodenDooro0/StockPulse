@@ -10,7 +10,7 @@ Arbitrary human-picked constants (such as "NT$ 1.5M equals a big trade", "5% mov
 
 - **Value Area**: Standard 70% (`~1σ`) volume expansion outward from POC.
 - **Outlier Big Trade**: Non-trial print exceeding both the symbol's 99th percentile (`P99`) and a robust log-MAD modified Z-score (`>= 3.5`) computed strictly on past/observed prints (no look-ahead).
-- **Low Volume Node (LVN)**: Strict local volume minimum inside an Impulse Volume Profile at or below the lower quartile (`Q1`) of active non-zero bins.
+- **Low Volume Node (LVN) & Retest Confirmation**: Strict local volume minimum inside an Impulse Volume Profile at or below the lower quartile (`Q1`) of active non-zero bins. Retest alerts (`LVN_ALERT`) default to exact tick touch/cross (`lvn_proximity_ticks=0`, no arbitrary proximity buffer) and require prior strict pro-trend clearance beyond the LVN band before a subsequent counter-trend pullback can trigger an alert.
 - **Absorption**: Effort-vs-result divergence at LVN where net counter-trend aggressive volume fails to close price past the LVN boundary, followed by a pro-trend Outlier Big Trade.
 - **Full-Body Confirmation**: Strict structural majority `|close - open| > (high - low) - |close - open|` closing on the pro-trend side of the LVN.
 - **Trend Extension Day**: Either zero untouched prior-balance POC exists ahead of entry in the trade direction, or session range exceeds `2 × prior_VA_width`.
