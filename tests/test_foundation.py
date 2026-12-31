@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import subprocess
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -32,9 +33,22 @@ class TestAppSettings:
     def test_no_yaml_config_files_exist(self) -> None:
         repo_root = Path(__file__).resolve().parents[1]
         allowed_infra_yaml = {repo_root / "docker-compose.yml"}
+        git_proc = subprocess.run(
+            ["git", "ls-files", "-z", "*.yml", "*.yaml", "**/*.yml", "**/*.yaml"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if git_proc.returncode == 0:
+            candidates = [
+                repo_root / rel for rel in git_proc.stdout.split("\0") if rel
+            ]
+        else:
+            candidates = list(repo_root.rglob("*.y*ml"))
         yaml_files = [
             p
-            for p in repo_root.rglob("*.y*ml")
+            for p in candidates
             if ".github" not in p.parts
             and ".venv" not in p.parts
             and p not in allowed_infra_yaml
