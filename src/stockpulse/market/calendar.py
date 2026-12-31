@@ -6,7 +6,6 @@ from enum import StrEnum
 from zoneinfo import ZoneInfo
 
 import exchange_calendars as xcals
-import pandas as pd
 
 TAIPEI_TZ = ZoneInfo("Asia/Taipei")
 
@@ -43,11 +42,10 @@ class TWSessionCalendar:
         self._cal = xcals.get_calendar("XTAI")
 
     def is_trading_day(self, day: date) -> bool:
-        return bool(self._cal.is_session(pd.Timestamp(day)))
+        return bool(self._cal.is_session(day))
 
     def previous_trading_day(self, day: date) -> date:
-        ts = pd.Timestamp(day)
-        prev = self._cal.previous_session(ts)
+        prev = self._cal.previous_session(day)
         return prev.date()
 
     def previous_n_trading_days(self, ref_date: date, n: int) -> list[date]:
@@ -67,7 +65,7 @@ class TWSessionCalendar:
     def trading_days_between(self, start: date, end: date) -> list[date]:
         if start > end:
             return []
-        sessions = self._cal.sessions_in_range(pd.Timestamp(start), pd.Timestamp(end))
+        sessions = self._cal.sessions_in_range(start, end)
         return [s.date() for s in sessions]
 
     def session_phase(self, ts: datetime) -> SessionPhase:

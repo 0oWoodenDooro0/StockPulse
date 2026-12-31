@@ -6,7 +6,6 @@ from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -22,6 +21,7 @@ from stockpulse.market.calendar import TAIPEI_TZ, TWSessionCalendar
 from stockpulse.market.models import CandleBar, OrderflowMode, TickerMeta, TradePrint, TradeSide
 from stockpulse.notify import DiscordNotifier
 from stockpulse.risk.engine import DailySessionRiskState
+from stockpulse.runner import SymbolScanRow
 
 
 def test_discord_lifecycle_embeds_session_start_eod_summary_and_system_alert() -> None:
@@ -35,7 +35,7 @@ def test_discord_lifecycle_embeds_session_start_eod_summary_and_system_alert() -
         halt_reason=None,
     )
     rows = [
-        SimpleNamespace(
+        SymbolScanRow(
             symbol="2330",
             name="台積電",
             can_day_trade=True,
@@ -49,7 +49,7 @@ def test_discord_lifecycle_embeds_session_start_eod_summary_and_system_alert() -
             orderflow_mode=OrderflowMode.TICK_AGGRESSOR,
             degraded_reason=None,
         ),
-        SimpleNamespace(
+        SymbolScanRow(
             symbol="2317",
             name="鴻海",
             can_day_trade=True,

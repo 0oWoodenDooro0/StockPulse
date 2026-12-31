@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -226,7 +226,7 @@ class IntradayJournal:
             self._conn.commit()
 
     @contextmanager
-    def transaction(self) -> Iterator[None]:
+    def transaction(self) -> Generator[None, None, None]:
         """Execute multiple journal writes atomically in a single SQLite transaction."""
         is_outer = self._in_transaction == 0
         if is_outer and not self._conn.in_transaction:

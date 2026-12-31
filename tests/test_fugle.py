@@ -540,6 +540,16 @@ class TestFugleStreamClient:
         bad["data"][0]["size"] = 0
         assert client.parse_trade_message(bad) is None
 
+    def test_parse_trade_message_accepts_bytes_frame(self) -> None:
+        import json
+
+        from stockpulse.market.fugle import FugleStreamClient
+
+        client = FugleStreamClient("key")
+        raw_bytes = json.dumps(_trade_message(9)).encode("utf-8")
+        trade = client.parse_trade_message(raw_bytes)
+        assert trade is not None and trade.serial == 9
+
     @pytest.mark.parametrize("bad_price", ["NaN", "Infinity", "-Infinity", "not-a-number"])
     def test_parse_trade_message_rejects_non_finite_or_invalid_price(
         self, bad_price: str

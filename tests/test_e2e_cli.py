@@ -4,7 +4,6 @@ import logging
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -14,6 +13,7 @@ from stockpulse.market.calendar import TAIPEI_TZ
 from stockpulse.market.models import OrderflowMode, TradeSide
 from stockpulse.notify import DiscordNotifier, redact_webhook_url
 from stockpulse.risk.engine import DailySessionRiskState, SizingDecision
+from stockpulse.runner import SymbolScanRow
 
 
 def _sample_event(
@@ -93,7 +93,7 @@ def test_discord_notifier_halt_and_scan_embeds() -> None:
     assert "DAILY_LOSS_HALT" in halt_embed["title"] or "停" in halt_embed["title"]
     assert "-20500" in str(halt_embed["fields"])
 
-    row = SimpleNamespace(
+    row = SymbolScanRow(
         symbol="2330",
         name="台積電",
         can_day_trade=True,

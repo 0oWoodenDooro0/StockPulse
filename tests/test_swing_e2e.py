@@ -5,7 +5,7 @@ import logging
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from typer.testing import CliRunner
@@ -25,7 +25,7 @@ from stockpulse.risk.swing import (
     SwingRiskEngine,
     SwingSizingDecision,
 )
-from stockpulse.runner import run_scan, run_watch
+from stockpulse.runner import SymbolScanRow, run_scan, run_watch
 from stockpulse.scheduler import run_serve
 
 
@@ -102,8 +102,8 @@ def _sample_scan_row(
     *,
     name: str = "台積電",
     degraded_reason: str | None = None,
-) -> SimpleNamespace:
-    return SimpleNamespace(
+) -> SymbolScanRow:
+    return SymbolScanRow(
         symbol=symbol,
         name=name,
         can_day_trade=True,
@@ -391,8 +391,8 @@ class _RecordingNotifier(DiscordNotifier):
         return True
 
 
-def _swing_settings(tmp_path: Path, **overrides: object) -> AppSettings:
-    defaults: dict[str, object] = {
+def _swing_settings(tmp_path: Path, **overrides: Any) -> AppSettings:
+    defaults: dict[str, Any] = {
         "strategy_mode": StrategyMode.SWING,
         "account_equity": Decimal("100000"),
         "allow_short": False,
