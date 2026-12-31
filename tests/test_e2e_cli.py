@@ -580,19 +580,19 @@ def test_backtest_runner_daily_loss_halt_blocks_subsequent_entries(tmp_path: Pat
             bars_5m_list.append(_bar(symbol, c0, 5, "101", "108", "101", "107.5", 225))
             minute += 5
 
-        # 1m pullback to LVN 105.5 -> outlier full-body long -> immediate stop at 106.
+        # 1m pullback to exact LVN 105.0 -> outlier full-body long -> immediate stop at 104.5.
         # Use negative delta strong enough to outweigh any prior retest accumulation.
         bars_1m_list.append(
-            _bar(symbol, t0 + timedelta(minutes=minute), 1, "107", "107", "105.5", "105.5", 200)
+            _bar(symbol, t0 + timedelta(minutes=minute), 1, "107", "107", "105.0", "105.0", 200)
         )
         minute += 1
         vol = 5000 * (3**cycle)
         bars_1m_list.append(
-            _bar(symbol, t0 + timedelta(minutes=minute), 1, "105.5", "107", "105.5", "107", vol)
+            _bar(symbol, t0 + timedelta(minutes=minute), 1, "105.0", "107", "105.0", "107", vol)
         )
         minute += 1
         bars_1m_list.append(
-            _bar(symbol, t0 + timedelta(minutes=minute), 1, "107", "107", "104.5", "104.5", 20)
+            _bar(symbol, t0 + timedelta(minutes=minute), 1, "107", "107", "104.0", "104.0", 20)
         )
         minute += 1
 
@@ -613,7 +613,7 @@ def test_backtest_runner_daily_loss_halt_blocks_subsequent_entries(tmp_path: Pat
         settings,
     )
     report = runner.run(symbol, day_trade, day_trade)
-    # 1.0% risk (10,000 TWD) on structural stop 107 -> 105 (~2,235/lot) takes 4 lots/trade;
+    # 1.0% risk (10,000 TWD) on structural stop 107 -> 104.5 (~2,742/lot) takes 3 lots/trade;
     # after 2 full stops + 1 shrunk trade, remaining daily allowance < 1 lot -> blocked!
     assert len(report.trades) == 3
     assert report.trades[-1].shares < report.trades[0].shares

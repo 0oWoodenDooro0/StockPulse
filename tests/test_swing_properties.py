@@ -8,7 +8,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
 
-from stockpulse.engine.state_machine import SignalEventType
+from stockpulse.engine.state_machine import EngineState, SignalEventType
 from stockpulse.engine.swing_machine import SwingAuctionEngine
 from stockpulse.engine.volume_profile import VolumeProfile
 from stockpulse.market.calendar import TAIPEI_TZ
@@ -498,3 +498,162 @@ TestCashSwingSystemModel.settings = settings(
     stateful_step_count=25,
     deadline=None,
 )
+
+
+@settings(max_examples=120, deadline=None)
+@given(
+    base_price_int=st.sampled_from([30, 58, 105, 520]),
+    prox_ticks=st.sampled_from([0, 1, 2]),
+    close_offset_ticks=st.integers(min_value=-3, max_value=3),
+    steps=st.lists(
+        st.tuples(
+            st.booleans(),
+            st.integers(min_value=-4, max_value=4),
+            st.integers(min_value=0, max_value=2),
+        ),
+        min_size=1,
+        max_size=12,
+    ),
+)
+def test_prop_swing_lvn_clearance_before_retest_and_exact_touch_liveness(
+    base_price_int: int,
+    prox_ticks: int,
+    close_offset_ticks: int,
+    steps: list[tuple[bool, int, int]],
+) -> None:
+    """Swing LVN_ALERT never fires without prior strict clearance above band; liveness holds."""
+    center = round_to_tick(Decimal(base_price_int), "nearest")
+    va_lo = step_ticks(center, -3)
+    va_hi = step_ticks(center, 3)
+    weekly = VolumeProfile(
+        bins={va_lo: 100, center: 500, va_hi: 100},
+        poc=center,
+        vah=va_hi,
+        val=va_lo,
+        total_volume=700,
+    )
+    engine = SwingAuctionEngine(
+        "2891",
+        weekly,
+        orderflow_mode=OrderflowMode.TICK_AGGRESSOR,
+        lvn_proximity_ticks=prox_ticks,
+    )
+    assert SwingAuctionEngine("2891", weekly).lvn_proximity_ticks == 0
+
+    day = date(2026, 3, 2)
+    t_seed = datetime(day.year, day.month, day.day, 9, 0, tzinfo=TAIPEI_TZ)
+    for sec in range(32):
+        engine.on_trade(
+            TradePrint(
+                symbol="2891",
+                timestamp=t_seed + timedelta(seconds=sec),
+                price=center,
+                size=10,
+                volume=10,
+                bid=step_ticks(center, -1),
+                ask=center,
+            )
+        )
+
+    p0 = va_hi
+    p_mid = step_ticks(p0, 3)
+    p_ext = step_ticks(p0, 6)
+    raw_close = step_ticks(p_mid, close_offset_ticks)
+    breakout_close = max(step_ticks(va_hi, 1), min(p_ext, raw_close))
+
+    p2 = step_ticks(p0, 2)
+    p4 = step_ticks(p0, 4)
+    engine.on_15m_bar(_bar("2891", day, 10, 0, p0, p2, p0, p2, 15, 300))
+    engine.on_15m_bar(_bar("2891", day, 10, 15, p_mid, p_mid, p_mid, p_mid, 15, 5))
+    engine.on_15m_bar(_bar("2891", day, 10, 30, p4, p_ext, p4, p_ext, 15, 300))
+    ev_oob = engine.on_60m_bar(_bar("2891", day, 10, 0, p0, p_ext, p0, breakout_close, 60, 605))
+    assert [e.event_type for e in ev_oob] == [SignalEventType.OUT_OF_BALANCE]
+    assert engine.active_lvns == [p_mid]
+
+    band_lo = step_ticks(p_mid, -prox_ticks)
+    band_hi = step_ticks(p_mid, prox_ticks)
+    armed = breakout_close > band_hi
+    armed_by_trade_at: datetime | None = None
+    last_px = breakout_close
+
+    base_11 = datetime(day.year, day.month, day.day, 11, 0, tzinfo=TAIPEI_TZ)
+    bar_idx = 0
+    for idx, (is_trade, offset, spread) in enumerate(steps):
+        if engine.state is not EngineState.IMBALANCE_LONG:
+            break
+        px = step_ticks(p_mid, offset)
+        if is_trade:
+            ts = base_11 + timedelta(minutes=bar_idx * 15, seconds=(idx % 50) + 1)
+            events = engine.on_trade(
+                TradePrint(symbol="2891", timestamp=ts, price=px, size=5, volume=5)
+            )
+            sweep_lo, sweep_hi = min(last_px, px), max(last_px, px)
+            touched = sweep_lo <= band_hi and sweep_hi >= band_lo
+            if armed and touched:
+                assert [e.event_type for e in events] == [SignalEventType.LVN_ALERT]
+                assert events[0].lvn_price == p_mid
+                if prox_ticks == 0:
+                    assert sweep_lo <= p_mid <= sweep_hi
+            else:
+                assert events == []
+                if not armed and px > band_hi:
+                    armed = True
+                    armed_by_trade_at = ts
+                last_px = px
+        else:
+            bar_ts = base_11 + timedelta(minutes=bar_idx * 15)
+            bar_lo = step_ticks(px, -spread)
+            bar_hi = step_ticks(px, spread)
+            events = engine.on_15m_bar(
+                CandleBar(
+                    symbol="2891",
+                    timestamp=bar_ts,
+                    timeframe_minutes=15,
+                    open=px,
+                    high=bar_hi,
+                    low=bar_lo,
+                    close=px,
+                    volume=20,
+                )
+            )
+            bar_eligible = armed and (armed_by_trade_at is None or bar_ts >= armed_by_trade_at)
+            touched = bar_lo <= band_hi and bar_hi >= band_lo
+            if bar_eligible and touched:
+                assert [e.event_type for e in events] == [SignalEventType.LVN_ALERT]
+                assert events[0].lvn_price == p_mid
+                if prox_ticks == 0:
+                    assert bar_lo <= p_mid <= bar_hi
+            else:
+                assert events == []
+                if not armed and bar_hi > band_hi:
+                    armed = True
+                    armed_by_trade_at = None
+                last_px = px
+            bar_idx += 1
+
+    if engine.state is EngineState.IMBALANCE_LONG:
+        if not armed:
+            clear_px = step_ticks(band_hi, 1)
+            assert (
+                engine.on_trade(
+                    TradePrint(
+                        symbol="2891",
+                        timestamp=base_11 + timedelta(minutes=(bar_idx + 1) * 15),
+                        price=clear_px,
+                        size=5,
+                        volume=5,
+                    )
+                )
+                == []
+            )
+        retest_ev = engine.on_trade(
+            TradePrint(
+                symbol="2891",
+                timestamp=base_11 + timedelta(minutes=(bar_idx + 2) * 15),
+                price=p_mid,
+                size=5,
+                volume=5,
+            )
+        )
+        assert [e.event_type for e in retest_ev] == [SignalEventType.LVN_ALERT]
+        assert retest_ev[0].lvn_price == p_mid
