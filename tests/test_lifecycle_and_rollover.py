@@ -5,7 +5,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from stockpulse.backtest import BacktestRunner
-from stockpulse.config import AppSettings, StrategyMode
+from stockpulse.config import AppSettings
 from stockpulse.engine.volume_profile import (
     PRIOR_POC_LOOKBACK_DAYS,
     compute_untouched_prior_pocs,
@@ -169,10 +169,8 @@ def test_scan_watch_and_backtest_use_unified_5_day_prior_poc_lookback(tmp_path: 
         )
     }
     settings = AppSettings(
-        strategy_mode=StrategyMode.INTRADAY,
         account_equity=Decimal("1000000"),
         allow_short=True,
-        allow_odd_lot=False,
         data_dir=tmp_path,
     )
 
@@ -253,9 +251,7 @@ def test_shared_intraday_lifecycle_entry_be_and_exit() -> None:
     )
     risk = IntradayRiskEngine(Decimal("1000000"), day)
     settings = AppSettings(
-        strategy_mode=StrategyMode.INTRADAY,
         account_equity=Decimal("1000000"),
-        allow_odd_lot=False,
     )
 
     entry_ev = SignalEvent(
@@ -400,10 +396,8 @@ async def test_run_watch_mid_process_day_rollover_rebuilds_session_closed_engine
                 yield t
 
     settings = AppSettings(
-        strategy_mode=StrategyMode.INTRADAY,
         account_equity=Decimal("1000000"),
         allow_short=True,
-        allow_odd_lot=False,
         data_dir=tmp_path,
     )
     risk = IntradayRiskEngine(Decimal("1000000"), day1)
@@ -532,10 +526,8 @@ async def test_run_watch_rollover_flattens_lingering_open_trade_and_carries_equi
                 yield t
 
     settings = AppSettings(
-        strategy_mode=StrategyMode.INTRADAY,
         account_equity=Decimal("1000000"),
         allow_short=True,
-        allow_odd_lot=False,
         data_dir=tmp_path,
     )
     risk = IntradayRiskEngine(Decimal("1000000"), day1)

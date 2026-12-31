@@ -45,6 +45,7 @@ class EngineState(StrEnum):
 
 
 class SignalEventType(StrEnum):
+    # Keep DiscordNotifier._EVENT_META in sync when adding/removing event types.
     OUT_OF_BALANCE = "OUT_OF_BALANCE"
     LVN_ALERT = "LVN_ALERT"
     ENTRY_TRIGGER = "ENTRY_TRIGGER"
@@ -53,9 +54,6 @@ class SignalEventType(StrEnum):
     TRAILING_STOP = "TRAILING_STOP"
     STOP_LOSS = "STOP_LOSS"
     EOD_FLATTEN = "EOD_FLATTEN"
-    STOP_BREACHED_T0_LOCKED = "STOP_BREACHED_T0_LOCKED"
-    BALANCE_RETURN_EXIT = "BALANCE_RETURN_EXIT"
-    PORTFOLIO_DRAWDOWN_HALT = "PORTFOLIO_DRAWDOWN_HALT"
 
 
 class SignalEvent(BaseModel):

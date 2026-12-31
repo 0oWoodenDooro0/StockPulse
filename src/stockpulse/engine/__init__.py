@@ -15,10 +15,6 @@ from stockpulse.engine.state_machine import (
     SignalEventType,
     SymbolAuctionEngine,
 )
-from stockpulse.engine.swing_machine import (
-    SwingAuctionEngine,
-    SwingPositionPlan,
-)
 from stockpulse.engine.volume_profile import (
     PRIOR_POC_LOOKBACK_DAYS,
     VolumeProfile,
@@ -37,8 +33,6 @@ __all__ = [
     "OrderflowTracker",
     "SignalEvent",
     "SignalEventType",
-    "SwingAuctionEngine",
-    "SwingPositionPlan",
     "SymbolAuctionEngine",
     "VolumeProfile",
     "build_volume_profile_from_bars",

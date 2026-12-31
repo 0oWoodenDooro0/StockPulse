@@ -31,4 +31,4 @@ While `ADR-0005` introduced an opt-in multi-day Cash Swing mode, small-capital T
 ## Consequences
 
 - `stockcli serve` automatically adapts its 5-symbol WebSocket watchlist every trading morning as stock prices and daily turnover shift, falling back to `STOCKPULSE_SYMBOLS` with `status=DEGRADED` if screening yields no eligible symbols.
-- `ADR-0005` remains active for opt-in `swing` mode; only its default-mode clause is superseded by this ADR.
+- `ADR-0005` was later superseded in full by `ADR-0007`, which removed opt-in `swing` mode and odd-lot support so this intraday board-lot model is the sole strategy mode.

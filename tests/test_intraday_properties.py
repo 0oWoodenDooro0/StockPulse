@@ -84,7 +84,6 @@ class _IntradayCashCapStateMachine(RuleBasedStateMachine):
             side,
             entry,
             stop,
-            allow_odd_lot=False,
             aggressive_profit_roll=profit_roll,
         )
         if self.halted_today:
@@ -229,7 +228,6 @@ def test_prop_daily_screener_affordability_ranking_and_zero_lookahead(
             "prior_trade_date": prior_day,
             "equity_budget": equity_dec,
             "allow_short": allow_short,
-            "allow_odd_lot": False,
             "fee_discount": Decimal("0.28"),
         }
         evals_clean.append(evaluate_candidate(prior_bars=[prior_bar], **kw))
@@ -889,7 +887,7 @@ def test_prop_shared_intraday_lifecycle_live_and_backtest_parity(
     exit_type: SignalEventType,
 ) -> None:
     """apply_intraday_position_event produces identical PnL and risk state for LIVE & BACKTEST."""
-    from stockpulse.config import AppSettings, StrategyMode
+    from stockpulse.config import AppSettings
 
     entry = round_to_tick(Decimal(raw_entry), "nearest")
     stop = step_ticks(entry, -stop_ticks if side is TradeSide.LONG else stop_ticks)
@@ -908,9 +906,7 @@ def test_prop_shared_intraday_lifecycle_live_and_backtest_parity(
         bins={entry: 1000},
     )
     app_settings = AppSettings(
-        strategy_mode=StrategyMode.INTRADAY,
         account_equity=Decimal("1000000"),
-        allow_odd_lot=False,
     )
 
     results = {}
