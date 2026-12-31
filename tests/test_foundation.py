@@ -12,7 +12,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from pydantic import ValidationError
 
-from stockpulse.config import AppSettings, StrategyMode, normalize_tw_symbol
+from stockpulse.config import AppSettings, normalize_tw_symbol
 from stockpulse.market import (
     TAIPEI_TZ,
     AggressorSide,
@@ -88,49 +88,31 @@ class TestAppSettings:
         monkeypatch.delenv("STOCKPULSE_SYMBOLS", raising=False)
         monkeypatch.delenv("STOCKPULSE_CANDIDATE_SYMBOLS", raising=False)
         monkeypatch.delenv("STOCKPULSE_ACCOUNT_EQUITY", raising=False)
-        monkeypatch.delenv("STOCKPULSE_STRATEGY_MODE", raising=False)
         monkeypatch.delenv("STOCKPULSE_ALLOW_SHORT", raising=False)
-        monkeypatch.delenv("STOCKPULSE_ALLOW_ODD_LOT", raising=False)
         monkeypatch.delenv("STOCKPULSE_INTRADAY_RISK_PCT", raising=False)
         monkeypatch.delenv("STOCKPULSE_INTRADAY_DAILY_MAX_LOSS_PCT", raising=False)
         monkeypatch.delenv("STOCKPULSE_ENFORCE_CASH_CAP", raising=False)
         monkeypatch.delenv("STOCKPULSE_AUTO_SELECT_SYMBOLS", raising=False)
         defaults = AppSettings(_env_file=None)
-        assert defaults.strategy_mode is StrategyMode.INTRADAY
         assert defaults.symbol_list == ["2303", "2609", "2337", "2618", "2356"]
         assert len(defaults.candidate_symbol_list) >= 10
         assert "2303" in defaults.candidate_symbol_list
         assert defaults.account_equity == Decimal("100000")
         assert defaults.allow_short is True
-        assert defaults.allow_odd_lot is False
         assert defaults.intraday_risk_pct == Decimal("0.01")
         assert defaults.intraday_daily_max_loss_pct == Decimal("0.02")
         assert defaults.enforce_cash_cap is True
         assert defaults.auto_select_symbols is True
-        assert defaults.odd_lot_min_commission == Decimal("1")
-        assert defaults.swing_risk_pct == Decimal("0.01")
-        assert defaults.swing_max_positions == 3
-        assert defaults.swing_max_drawdown_pct == Decimal("0.06")
-        assert defaults.swing_profile_days == 5
         assert defaults.fugle_ws_max_symbols == 5
         assert defaults.fugle_rest_rpm == 50
         assert defaults.pre_market_lead_minutes == 10
         assert defaults.post_close_grace_minutes == 1
 
-        monkeypatch.setenv("STOCKPULSE_STRATEGY_MODE", "swing")
         monkeypatch.setenv("STOCKPULSE_SYMBOLS", " 2330, 2317 , 2330, 00631l ")
         monkeypatch.setenv("STOCKPULSE_ACCOUNT_EQUITY", "2500000")
         cfg = AppSettings(_env_file=None)
-        assert cfg.strategy_mode is StrategyMode.SWING
-        assert cfg.allow_odd_lot is True
         assert cfg.symbol_list == ["2330", "2317", "00631L"]
         assert cfg.account_equity == Decimal("2500000")
-
-        # Explicit STOCKPULSE_ALLOW_ODD_LOT=false still overrides swing's odd-lot default.
-        monkeypatch.setenv("STOCKPULSE_ALLOW_ODD_LOT", "false")
-        cfg_board_swing = AppSettings(_env_file=None)
-        assert cfg_board_swing.strategy_mode is StrategyMode.SWING
-        assert cfg_board_swing.allow_odd_lot is False
 
     @pytest.mark.parametrize("bad", ["", "   ", "2330!", "23 30"])
     def test_normalize_tw_symbol_rejects_invalid(self, bad: str) -> None:
@@ -140,7 +122,6 @@ class TestAppSettings:
     @pytest.mark.parametrize(
         ("field", "value"),
         [
-            ("strategy_mode", "invalid"),
             ("account_equity", Decimal("0")),
             ("account_equity", Decimal("-100")),
             ("broker_fee_discount", Decimal("0")),
@@ -149,13 +130,6 @@ class TestAppSettings:
             ("intraday_risk_pct", Decimal("1.1")),
             ("intraday_daily_max_loss_pct", Decimal("0")),
             ("intraday_daily_max_loss_pct", Decimal("1.1")),
-            ("odd_lot_min_commission", Decimal("-1")),
-            ("swing_risk_pct", Decimal("0")),
-            ("swing_risk_pct", Decimal("1.1")),
-            ("swing_max_positions", 0),
-            ("swing_max_drawdown_pct", Decimal("0")),
-            ("swing_max_drawdown_pct", Decimal("1.1")),
-            ("swing_profile_days", 0),
             ("fugle_rest_rpm", 0),
             ("fugle_rest_rpm", 61),
             ("fugle_ws_max_symbols", 0),

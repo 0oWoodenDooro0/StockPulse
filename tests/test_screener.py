@@ -5,7 +5,7 @@ from decimal import Decimal
 
 import pytest
 
-from stockpulse.config import AppSettings, StrategyMode
+from stockpulse.config import AppSettings
 from stockpulse.market.calendar import TAIPEI_TZ, TWSessionCalendar
 from stockpulse.market.models import CandleBar, TickerMeta
 from stockpulse.screener import evaluate_candidate, select_daily_symbols
@@ -99,7 +99,6 @@ class TestDailyScreener:
             prior_trade_date=prior_day,
             equity_budget=Decimal("100000"),
             allow_short=True,
-            allow_odd_lot=False,
             fee_discount=Decimal("0.28"),
         )
         assert ev_expensive.eligible is False
@@ -118,7 +117,6 @@ class TestDailyScreener:
             prior_trade_date=prior_day,
             equity_budget=Decimal("100000"),
             allow_short=True,
-            allow_odd_lot=False,
             fee_discount=Decimal("0.28"),
         )
         assert ev_no_short_dt.eligible is False
@@ -136,7 +134,6 @@ class TestDailyScreener:
             prior_trade_date=prior_day,
             equity_budget=Decimal("100000"),
             allow_short=False,
-            allow_odd_lot=False,
             fee_discount=Decimal("0.28"),
         )
         assert ev_buy_dt_ok.eligible is True
@@ -157,7 +154,6 @@ class TestDailyScreener:
             prior_trade_date=prior_day,
             equity_budget=Decimal("100000"),
             allow_short=True,
-            allow_odd_lot=False,
             fee_discount=Decimal("0.28"),
         )
         assert ev.eligible is False
@@ -190,10 +186,8 @@ class TestDailyScreener:
         client = _FakeScreenerClient(metas, candles, fail_symbols={"8888"})
         settings = AppSettings(
             _env_file=None,
-            strategy_mode=StrategyMode.INTRADAY,
             account_equity=Decimal("100000"),
             allow_short=True,
-            allow_odd_lot=False,
             fugle_ws_max_symbols=3,
         )
 

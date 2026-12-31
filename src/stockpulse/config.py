@@ -3,20 +3,12 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from decimal import Decimal
-from enum import StrEnum
 from pathlib import Path
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _TW_SYMBOL_RE = re.compile(r"^[0-9A-Z]+$")
-
-
-class StrategyMode(StrEnum):
-    """Supported execution strategy modes."""
-
-    SWING = "swing"
-    INTRADAY = "intraday"
 
 
 def normalize_tw_symbol(symbol: str) -> str:
@@ -49,7 +41,6 @@ class AppSettings(BaseSettings):
         extra="ignore",
     )
 
-    strategy_mode: StrategyMode = StrategyMode.INTRADAY
     fugle_api_key: str = ""
     discord_webhook_url: str = ""
     data_dir: Path = Path(".data")
@@ -66,8 +57,6 @@ class AppSettings(BaseSettings):
         le=Decimal("1"),
     )
     allow_short: bool = True
-    allow_odd_lot: bool = False
-    odd_lot_min_commission: Decimal = Field(default=Decimal("1"), ge=Decimal("0"))
 
     intraday_risk_pct: Decimal = Field(
         default=Decimal("0.01"),
@@ -81,19 +70,6 @@ class AppSettings(BaseSettings):
     )
     enforce_cash_cap: bool = True
 
-    swing_risk_pct: Decimal = Field(
-        default=Decimal("0.01"),
-        gt=Decimal("0"),
-        le=Decimal("1"),
-    )
-    swing_max_positions: int = Field(default=3, ge=1)
-    swing_max_drawdown_pct: Decimal = Field(
-        default=Decimal("0.06"),
-        gt=Decimal("0"),
-        le=Decimal("1"),
-    )
-    swing_profile_days: int = Field(default=5, ge=1)
-
     fugle_rest_rpm: int = Field(default=50, ge=1, le=60)
     fugle_ws_max_symbols: int = Field(default=5, ge=1, le=5)
 
@@ -105,26 +81,12 @@ class AppSettings(BaseSettings):
         "broker_fee_discount",
         "intraday_risk_pct",
         "intraday_daily_max_loss_pct",
-        "odd_lot_min_commission",
-        "swing_risk_pct",
-        "swing_max_drawdown_pct",
     )
     @classmethod
     def _must_be_finite(cls, value: Decimal) -> Decimal:
         if not value.is_finite():
             raise ValueError(f"Expected finite Decimal, got {value!r}")
         return value
-
-    @model_validator(mode="after")
-    def _apply_mode_defaults(self) -> AppSettings:
-        """Preserve ADR-0005 odd-lot default in opt-in swing mode unless explicitly overridden."""
-        if (
-            self.strategy_mode is StrategyMode.SWING
-            and "allow_odd_lot" not in self.model_fields_set
-        ):
-            # Use object.__setattr__ so model_fields_set still reflects explicit user overrides.
-            object.__setattr__(self, "allow_odd_lot", True)
-        return self
 
     @property
     def symbol_list(self) -> list[str]:

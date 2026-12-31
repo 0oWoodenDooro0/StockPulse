@@ -74,7 +74,6 @@ def _check_static_eligibility(
     can_buy_day_trade: bool,
     equity_budget: Decimal,
     allow_short: bool,
-    allow_odd_lot: bool,
     fee_discount: Decimal,
 ) -> tuple[Decimal, str | None]:
     """Check statutory day-trade eligibility and exact Decimal board-lot affordability."""
@@ -85,7 +84,7 @@ def _check_static_eligibility(
     dt_ok = can_day_trade if allow_short else (can_day_trade or can_buy_day_trade)
     if not dt_ok:
         return board_lot_cost, "NOT_DAY_TRADE_ELIGIBLE"
-    if not allow_odd_lot and board_lot_cost > equity_budget:
+    if board_lot_cost > equity_budget:
         return board_lot_cost, "EXCEEDS_EQUITY_FOR_BOARD_LOT"
     return board_lot_cost, None
 
@@ -152,7 +151,6 @@ def evaluate_candidate(
     prior_trade_date: date,
     equity_budget: Decimal,
     allow_short: bool,
-    allow_odd_lot: bool,
     fee_discount: Decimal,
 ) -> CandidateEvaluation:
     """Evaluate one candidate symbol strictly using prior-session data (zero look-ahead)."""
@@ -164,7 +162,6 @@ def evaluate_candidate(
         can_buy_day_trade=can_buy_day_trade,
         equity_budget=equity_budget,
         allow_short=allow_short,
-        allow_odd_lot=allow_odd_lot,
         fee_discount=fee_discount,
     )
     if static_reject is not None:
@@ -258,7 +255,6 @@ def select_daily_symbols(
                 can_buy_day_trade=meta.can_buy_day_trade,
                 equity_budget=equity_budget,
                 allow_short=settings.allow_short,
-                allow_odd_lot=settings.allow_odd_lot,
                 fee_discount=settings.broker_fee_discount,
             )
             if static_reject is not None:

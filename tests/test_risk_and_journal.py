@@ -21,9 +21,6 @@ from stockpulse.risk.engine import (
     DAY_TRADE_TAX_RATE,
     DEFAULT_BASE_RISK_PCT,
     DEFAULT_DAILY_MAX_LOSS_PCT,
-    DEFAULT_ODD_LOT_MIN_COMMISSION,
-    EQUITY_SELL_TAX_RATE,
-    ETF_SELL_TAX_RATE,
     MIN_COMMISSION,
     DailySessionRiskState,
     IntradayRiskEngine,
@@ -31,10 +28,8 @@ from stockpulse.risk.engine import (
     calculate_day_trade_tax,
     calculate_leg_commission,
     calculate_roundtrip_cost,
-    calculate_sell_tax,
     calculate_trade_pnl,
     compute_cost_adjusted_be,
-    is_tw_etf_symbol,
 )
 
 
@@ -49,161 +44,8 @@ def test_statutory_constants_are_exact_decimals() -> None:
     assert str(DEFAULT_BASE_RISK_PCT) == "0.0025"
     assert isinstance(DEFAULT_DAILY_MAX_LOSS_PCT, Decimal)
     assert str(DEFAULT_DAILY_MAX_LOSS_PCT) == "0.02"
-    assert isinstance(DEFAULT_ODD_LOT_MIN_COMMISSION, Decimal)
-    assert str(DEFAULT_ODD_LOT_MIN_COMMISSION) == "1"
-    assert isinstance(EQUITY_SELL_TAX_RATE, Decimal)
-    assert str(EQUITY_SELL_TAX_RATE) == "0.003"
-    assert isinstance(ETF_SELL_TAX_RATE, Decimal)
-    assert str(ETF_SELL_TAX_RATE) == "0.001"
     assert isinstance(BOARD_LOT_SHARES, int)
     assert BOARD_LOT_SHARES == 1000
-
-
-def test_is_tw_etf_symbol_and_non_day_trade_tax_and_odd_lot_fees() -> None:
-    assert is_tw_etf_symbol("0050") is True
-    assert is_tw_etf_symbol(" 00631l ") is True
-    assert is_tw_etf_symbol("00878") is True
-    assert is_tw_etf_symbol("2330") is False
-    assert is_tw_etf_symbol("2317") is False
-    with pytest.raises(ValueError):
-        is_tw_etf_symbol("2330!")
-
-    # Odd-lot commission uses NT$ 1 floor vs board-lot NT$ 20 floor
-    # 1,000 * 0.001425 * 0.28 = 0.399 -> ceil = 1
-    assert calculate_leg_commission(Decimal("1000"), Decimal("0.28"), is_odd_lot=True) == Decimal(
-        "1"
-    )
-    assert calculate_leg_commission(Decimal("1000"), Decimal("0.28"), is_odd_lot=False) == Decimal(
-        "20"
-    )
-    # 18,000 * 0.001425 * 0.28 = 7.182 -> ceil = 8 (odd lot) vs 20 (board lot)
-    assert calculate_leg_commission(Decimal("18000"), Decimal("0.28"), is_odd_lot=True) == Decimal(
-        "8"
-    )
-    assert calculate_leg_commission(
-        Decimal("1000"), Decimal("0.28"), is_odd_lot=True, odd_lot_min_commission=Decimal("5")
-    ) == Decimal("5")
-    assert calculate_leg_commission(
-        Decimal("0"), Decimal("0.28"), is_odd_lot=True
-    ) == Decimal("0")
-
-    # Statutory sell tax with ROUND_CEILING
-    assert calculate_sell_tax(Decimal("100000"), day_trade=True) == Decimal("150")
-    assert calculate_sell_tax(Decimal("100000"), day_trade=False, symbol="2330") == Decimal("300")
-    assert calculate_sell_tax(Decimal("100001"), day_trade=False, symbol="2330") == Decimal("301")
-    assert calculate_sell_tax(Decimal("100000"), day_trade=False, symbol="0050") == Decimal("100")
-    assert calculate_sell_tax(Decimal("100001"), day_trade=False, symbol="0050") == Decimal("101")
-    assert calculate_sell_tax(Decimal("100000"), day_trade=False) == Decimal("300")
-    assert calculate_sell_tax(Decimal("0"), day_trade=False, symbol="0050") == Decimal("0")
-
-    # Round-trip odd-lot ETF vs regular stock (day_trade=False)
-    # 100 shares @ 180 -> buy/sell notional = 18,000, comm = 8 each
-    # ETF 0050 tax = ceil(18000 * 0.001) = 18 -> total = 34
-    # Stock 2330 tax = ceil(18000 * 0.003) = 54 -> total = 70
-    assert (
-        calculate_roundtrip_cost(
-            Decimal("180"),
-            Decimal("180"),
-            100,
-            TradeSide.LONG,
-            Decimal("0.28"),
-            day_trade=False,
-            symbol="0050",
-        )
-        == Decimal("34")
-    )
-    assert (
-        calculate_roundtrip_cost(
-            Decimal("180"),
-            Decimal("180"),
-            100,
-            TradeSide.LONG,
-            Decimal("0.28"),
-            day_trade=False,
-            symbol="2330",
-        )
-        == Decimal("70")
-    )
-
-    # Boundary: 999 shares uses odd-lot floor (8); 1000 shares uses board-lot floor (20)
-    # 999 @ 20 = 19,980 -> comm ceil(7.97202)=8; tax (0050) ceil(19.98)=20 -> 8+8+20=36
-    # 1000 @ 20 = 20,000 -> comm max(20, 8)=20; tax (0050) ceil(20.0)=20 -> 20+20+20=60
-    assert calculate_roundtrip_cost(
-        Decimal("20"),
-        Decimal("20"),
-        999,
-        TradeSide.LONG,
-        Decimal("0.28"),
-        day_trade=False,
-        symbol="0050",
-    ) == Decimal("36")
-    assert calculate_roundtrip_cost(
-        Decimal("20"),
-        Decimal("20"),
-        1000,
-        TradeSide.LONG,
-        Decimal("0.28"),
-        day_trade=False,
-        symbol="0050",
-    ) == Decimal("60")
-
-    # Cost-adjusted BE in non-day-trade mode
-    # 2330 100 shares @ 100 (0.28): comm=4+4, tax=30 -> cost=38 -> 100.5 gross=50, fees=4+5+31=40
-    # net = 10 >= 0; 100.0 net = -38 < 0
-    be_stock = compute_cost_adjusted_be(
-        TradeSide.LONG,
-        Decimal("100"),
-        100,
-        Decimal("0.28"),
-        day_trade=False,
-        symbol="2330",
-    )
-    assert be_stock == Decimal("100.5")
-    assert (
-        calculate_trade_pnl(
-            TradeSide.LONG,
-            Decimal("100"),
-            be_stock,
-            100,
-            Decimal("0.28"),
-            day_trade=False,
-            symbol="2330",
-        )[2]
-        == Decimal("10")
-    )
-    # 0050 100 shares @ 100 (0.28): comm=4+4, tax=10 -> cost=18 -> 100.5 net = 50 - (4+5+11) = 30
-    be_etf = compute_cost_adjusted_be(
-        TradeSide.LONG,
-        Decimal("100"),
-        100,
-        Decimal("0.28"),
-        day_trade=False,
-        symbol="0050",
-    )
-    assert be_etf == Decimal("100.5")
-    assert (
-        calculate_trade_pnl(
-            TradeSide.LONG,
-            Decimal("100"),
-            be_etf,
-            100,
-            Decimal("0.28"),
-            day_trade=False,
-            symbol="0050",
-        )[2]
-        == Decimal("30")
-    )
-
-    with pytest.raises(ValueError):
-        calculate_leg_commission(
-            Decimal("1000"), Decimal("0.28"), is_odd_lot=True, odd_lot_min_commission=Decimal("-1")
-        )
-    with pytest.raises(ValueError):
-        calculate_sell_tax(Decimal("1000"), day_trade=False, symbol="BAD!")
-    with pytest.raises(ValueError):
-        calculate_roundtrip_cost(
-            Decimal("100"), Decimal("100"), 100, TradeSide.LONG, board_lot=0
-        )
 
 
 def test_commission_and_tax_conservative_ceiling_and_minimum() -> None:
@@ -356,25 +198,22 @@ def test_risk_engine_base_sizing_includes_fees_and_tax() -> None:
     assert loss_3_lots > Decimal("2500")
 
 
-def test_risk_engine_odd_lot_sizing_and_rejections() -> None:
+def test_risk_engine_board_lot_sizing_and_rejections() -> None:
     engine = IntradayRiskEngine(Decimal("500000"), date(2026, 12, 30))
     # Base budget = 1,250 TWD; 1 lot @ 100 -> stop 98 has price loss 2000 > 1250
-    rejected_lot = engine.evaluate_entry(
-        "2330", TradeSide.LONG, Decimal("100"), Decimal("98"), allow_odd_lot=False
-    )
+    rejected_lot = engine.evaluate_entry("2330", TradeSide.LONG, Decimal("100"), Decimal("98"))
     assert rejected_lot.approved is False
     assert rejected_lot.shares == 0
     assert rejected_lot.lots == 0
     assert rejected_lot.cost_adjusted_be is None
-    assert rejected_lot.reject_reason is not None
+    assert rejected_lot.reject_reason == "INSUFFICIENT_RISK_BUDGET_FOR_MIN_UNIT"
 
-    approved_odd = engine.evaluate_entry(
-        "2330", TradeSide.LONG, Decimal("100"), Decimal("98"), allow_odd_lot=True
-    )
-    assert approved_odd.approved is True
-    assert 0 < approved_odd.shares < 1000
-    assert approved_odd.lots == 0
-    assert approved_odd.estimated_max_loss <= approved_odd.risk_budget
+    # Tighter stop 99.0 on 1 lot @ 100 fits inside 1,250 budget -> strictly board-lot multiple
+    approved_lot = engine.evaluate_entry("2330", TradeSide.LONG, Decimal("100"), Decimal("99"))
+    assert approved_lot.approved is True
+    assert approved_lot.shares == 1000
+    assert approved_lot.lots == 1
+    assert approved_lot.estimated_max_loss <= approved_lot.risk_budget
 
     # Invalid stop sides & non-positive prices
     assert not engine.evaluate_entry(
@@ -451,16 +290,17 @@ def test_profit_rolling_caps_risk_to_house_money() -> None:
     engine.register_open_risk("2317", Decimal("700"))
     assert engine.active_trade_risk_budget(aggressive_profit_roll=True) == Decimal("500")
 
-    # Evaluation with profit rolling marks profit_rolling_active=True and respects cap
+    # Evaluation with profit rolling marks profit_rolling_active=True and respects cap (board lots)
     decision = engine.evaluate_entry(
         "2454",
         TradeSide.LONG,
-        Decimal("100"),
-        Decimal("99.5"),
-        allow_odd_lot=True,
+        Decimal("50"),
+        Decimal("49.7"),
         aggressive_profit_roll=True,
     )
     assert decision.approved is True
+    assert decision.shares == 1000
+    assert decision.lots == 1
     assert decision.profit_rolling_active is True
     assert decision.risk_budget == Decimal("500")
     assert decision.estimated_max_loss <= Decimal("500")
@@ -487,18 +327,14 @@ def test_intraday_cash_cap_enforces_board_lot_affordability_and_open_notional() 
     assert engine.available_cash == Decimal("100000")
 
     # 100 TWD x 1000 = 100,000 + 40 buy commission = 100,040 > 100,000 -> rejected
-    too_expensive = engine.evaluate_entry(
-        "2303", TradeSide.LONG, Decimal("100"), Decimal("99.5"), allow_odd_lot=False
-    )
+    too_expensive = engine.evaluate_entry("2303", TradeSide.LONG, Decimal("100"), Decimal("99.5"))
     assert too_expensive.approved is False
     assert too_expensive.reject_reason == "INSUFFICIENT_CASH_FOR_MIN_UNIT"
     assert too_expensive.shares == 0
 
     # 20 TWD with tight 0.05 stop and 1,000 TWD budget: risk alone would allow >5 lots,
     # but cash cap (100,000 TWD incl. commission) caps at 4 lots (80,000 + 32 = 80,032).
-    capped = engine.evaluate_entry(
-        "2610", TradeSide.LONG, Decimal("20"), Decimal("19.95"), allow_odd_lot=False
-    )
+    capped = engine.evaluate_entry("2610", TradeSide.LONG, Decimal("20"), Decimal("19.95"))
     assert capped.approved is True
     assert capped.lots == 4
     assert capped.shares == 4000
@@ -511,16 +347,12 @@ def test_intraday_cash_cap_enforces_board_lot_affordability_and_open_notional() 
     assert engine.available_cash == Decimal("39976")
 
     # A 45 TWD stock (45,020 required) cannot fit in remaining 39,976 cash
-    blocked = engine.evaluate_entry(
-        "2618", TradeSide.LONG, Decimal("45"), Decimal("44.8"), allow_odd_lot=False
-    )
+    blocked = engine.evaluate_entry("2618", TradeSide.LONG, Decimal("45"), Decimal("44.8"))
     assert blocked.approved is False
     assert blocked.reject_reason == "INSUFFICIENT_CASH_FOR_MIN_UNIT"
 
     # A 30 TWD stock (30,020 required) fits in 1 board lot
-    second = engine.evaluate_entry(
-        "2353", TradeSide.LONG, Decimal("30"), Decimal("29.7"), allow_odd_lot=False
-    )
+    second = engine.evaluate_entry("2353", TradeSide.LONG, Decimal("30"), Decimal("29.7"))
     assert second.approved is True
     assert second.lots == 1
     assert second.required_cash <= engine.available_cash
@@ -587,17 +419,13 @@ def test_journal_persists_open_notional_and_migrates_legacy_daily_sessions(tmp_p
         )
         restored.state = loaded
         assert restored.available_cash == Decimal("15166")
-        blocked = restored.evaluate_entry(
-            "2618", TradeSide.LONG, Decimal("46"), Decimal("45.8"), allow_odd_lot=False
-        )
+        blocked = restored.evaluate_entry("2618", TradeSide.LONG, Decimal("46"), Decimal("45.8"))
         assert blocked.approved is False
         assert blocked.reject_reason == "INSUFFICIENT_CASH_FOR_MIN_UNIT"
 
 
 def test_journal_roundtrips_every_field_of_risk_state_models(tmp_path: Path) -> None:
     """Guardrail: every Pydantic field on persisted risk state models must survive SQLite reload."""
-    from stockpulse.risk.swing import OpenSwingPosition, PortfolioRiskState
-
     db_path = tmp_path / "parity.db"
     day = date(2026, 12, 30)
 
@@ -619,46 +447,70 @@ def test_journal_roundtrips_every_field_of_risk_state_models(tmp_path: Path) -> 
     )
     daily_state = DailySessionRiskState(**daily_values)
 
-    # Construct non-default values for EVERY field on PortfolioRiskState.
-    swing_pos = OpenSwingPosition(
-        symbol="2303",
-        entry_date=date(2026, 12, 29),
-        entry_price=Decimal("84.8"),
-        stop_price=Decimal("83.0"),
-        shares=500,
-        cost_basis=Decimal("42417"),
-        risk_amount=Decimal("980"),
-        t0_stop_breached=True,
-        target_price=Decimal("88.0"),
-    )
-    portfolio_values: dict[str, object] = {
-        "starting_equity": Decimal("150000"),
-        "equity": Decimal("141000"),
-        "high_water_mark": Decimal("155000"),
-        "realized_pnl": Decimal("-9000"),
-        "open_positions": {"2303": swing_pos},
-        "trades_closed": 4,
-        "halted": True,
-        "halt_reason": "PORTFOLIO_DRAWDOWN_HALT",
-        "risk_pct": Decimal("0.012"),
-        "max_positions": 2,
-        "max_drawdown_pct": Decimal("0.05"),
-    }
-    assert set(portfolio_values) == set(PortfolioRiskState.model_fields), (
-        "New field added to PortfolioRiskState — add SQLite persistence and update this test!"
-    )
-    portfolio_state = PortfolioRiskState(**portfolio_values)
-
     with IntradayJournal(db_path) as journal:
         journal.upsert_daily_session(daily_state)
-        journal.upsert_open_position(swing_pos, source="MANUAL")
-        journal.upsert_portfolio_state(portfolio_state, mode="swing")
 
     with IntradayJournal(db_path) as reopened:
         loaded_daily = reopened.get_daily_session(day)
         assert loaded_daily == daily_state
-        loaded_portfolio = reopened.get_portfolio_state(mode="swing")
-        assert loaded_portfolio == portfolio_state
+
+
+def test_journal_opens_legacy_db_with_removed_swing_tables_non_destructively(
+    tmp_path: Path,
+) -> None:
+    """Pre-ADR-0007 SQLite DBs remain readable without dropping legacy tables."""
+    db_path = tmp_path / "legacy.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "CREATE TABLE open_positions (symbol TEXT PRIMARY KEY, shares INTEGER NOT NULL)"
+        )
+        conn.execute("INSERT INTO open_positions VALUES ('2303', 100)")
+        conn.execute(
+            "CREATE TABLE portfolio_state (mode TEXT PRIMARY KEY, equity TEXT NOT NULL)"
+        )
+        conn.execute("INSERT INTO portfolio_state VALUES ('swing', '100000')")
+        conn.commit()
+
+    day = date(2026, 12, 30)
+    with IntradayJournal(db_path) as journal:
+        state = DailySessionRiskState(trade_date=day, starting_equity=Decimal("100000"))
+        journal.upsert_daily_session(state)
+        assert journal.get_daily_session(day) == state
+
+    # Legacy tables remain untouched (non-destructive) and new DBs do not create them.
+    with sqlite3.connect(db_path) as conn:
+        tables = {
+            row[0]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        assert {"open_positions", "portfolio_state", "daily_sessions", "trades"}.issubset(tables)
+
+    fresh_path = tmp_path / "fresh.db"
+    with IntradayJournal(fresh_path):
+        pass
+    with sqlite3.connect(fresh_path) as conn:
+        fresh_tables = {
+            row[0]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        assert "open_positions" not in fresh_tables
+        assert "portfolio_state" not in fresh_tables
+
+
+def test_journal_transaction_rolls_back_on_error(tmp_path: Path) -> None:
+    db_path = tmp_path / "tx.db"
+    day = date(2026, 12, 30)
+    state = DailySessionRiskState(trade_date=day, starting_equity=Decimal("100000"))
+
+    with IntradayJournal(db_path) as journal:
+        with pytest.raises(RuntimeError, match="boom"), journal.transaction():
+            journal.upsert_daily_session(state)
+            raise RuntimeError("boom")
+        assert journal.get_daily_session(day) is None
+
+        with journal.transaction():
+            journal.upsert_daily_session(state)
+        assert journal.get_daily_session(day) == state
 
 
 def test_journal_session_and_signal_events_roundtrip(tmp_path: Path) -> None:
@@ -866,13 +718,13 @@ def test_journal_list_trades_by_exact_trade_date(tmp_path: Path) -> None:
     with IntradayJournal(tmp_path / "journal.db") as journal:
         journal.record_trade(make("2330", day_a, "LIVE"))
         journal.record_trade(make("2330", day_b, "LIVE"))
-        journal.record_trade(make("2317", day_b, "SWING_LIVE"))
+        journal.record_trade(make("2317", day_b, "BACKTEST"))
 
         by_date = journal.list_trades(trade_date=day_b)
         assert [t.symbol for t in by_date] == ["2330", "2317"]
         assert all(t.trade_date == day_b for t in by_date)
 
-        by_date_mode = journal.list_trades(mode="SWING_LIVE", trade_date=day_b)
+        by_date_mode = journal.list_trades(mode="BACKTEST", trade_date=day_b)
         assert [t.symbol for t in by_date_mode] == ["2317"]
 
         # days and trade_date are mutually exclusive filters
@@ -1064,6 +916,30 @@ _FEE_DISCOUNTS = st.decimals(
 
 @settings(max_examples=250, deadline=None)
 @given(
+    notional=st.integers(min_value=1, max_value=50_000_000).map(Decimal),
+    fee_discount=_FEE_DISCOUNTS,
+)
+def test_prop_commission_and_day_trade_tax_conservative_ceiling_and_floor(
+    notional: Decimal,
+    fee_discount: Decimal,
+) -> None:
+    comm = calculate_leg_commission(notional, fee_discount)
+    exact_comm = notional * COMMISSION_RATE * fee_discount
+    assert comm == comm.to_integral_value()
+    assert comm >= Decimal("20")
+    assert comm >= exact_comm
+    if comm > Decimal("20"):
+        assert comm - Decimal("1") < exact_comm
+
+    tax = calculate_day_trade_tax(notional)
+    exact_tax = notional * DAY_TRADE_TAX_RATE
+    assert tax == tax.to_integral_value()
+    assert tax >= exact_tax
+    assert tax - Decimal("1") < exact_tax
+
+
+@settings(max_examples=250, deadline=None)
+@given(
     side=st.sampled_from([TradeSide.LONG, TradeSide.SHORT]),
     entry_price=_TICK_PRICES,
     lots=st.integers(min_value=1, max_value=50),
@@ -1100,7 +976,6 @@ def test_prop_cost_adjusted_be_valid_tick_and_tightest(
     side=st.sampled_from([TradeSide.LONG, TradeSide.SHORT]),
     entry_price=_TICK_PRICES,
     stop_ticks=st.integers(min_value=1, max_value=15),
-    allow_odd_lot=st.booleans(),
     fee_discount=_FEE_DISCOUNTS,
     realized_pnl=st.integers(min_value=-200_000, max_value=200_000).map(Decimal),
     aggressive_roll=st.booleans(),
@@ -1110,7 +985,6 @@ def test_prop_evaluate_entry_respects_budget_and_lot_multiples(
     side: TradeSide,
     entry_price: Decimal,
     stop_ticks: int,
-    allow_odd_lot: bool,
     fee_discount: Decimal,
     realized_pnl: Decimal,
     aggressive_roll: bool,
@@ -1129,7 +1003,6 @@ def test_prop_evaluate_entry_respects_budget_and_lot_multiples(
         side,
         entry_price,
         stop_price,
-        allow_odd_lot=allow_odd_lot,
         fee_discount=fee_discount,
         aggressive_profit_roll=aggressive_roll,
     )
@@ -1149,12 +1022,11 @@ def test_prop_evaluate_entry_respects_budget_and_lot_multiples(
         >= Decimal("0")
     )
 
-    if not allow_odd_lot:
-        assert decision.shares % BOARD_LOT_SHARES == 0
-        assert decision.lots == decision.shares // BOARD_LOT_SHARES
+    assert decision.shares % BOARD_LOT_SHARES == 0
+    assert decision.lots == decision.shares // BOARD_LOT_SHARES
 
-    # Optimality: one extra unit strictly exceeds risk_budget
-    extra_shares = decision.shares + (1 if allow_odd_lot else BOARD_LOT_SHARES)
+    # Optimality: one extra board lot strictly exceeds risk_budget
+    extra_shares = decision.shares + BOARD_LOT_SHARES
     extra_loss = -calculate_trade_pnl(side, entry_price, stop_price, extra_shares, fee_discount)[2]
     assert extra_loss > decision.risk_budget
 
@@ -1199,7 +1071,6 @@ def test_prop_profit_rolling_guarantees_non_negative_worst_case_day(
         TradeSide.LONG,
         entry_price,
         stop_price,
-        allow_odd_lot=True,
         fee_discount=fee_discount,
         aggressive_profit_roll=True,
     )
@@ -1220,7 +1091,7 @@ class _RiskEngineStateMachine(RuleBasedStateMachine):
     @rule(symbol=st.sampled_from(["2330", "2317", "2454", "2308", "2382"]))
     def open_position(self, symbol: str) -> None:
         decision = self.engine.evaluate_entry(
-            symbol, TradeSide.LONG, Decimal("100"), Decimal("99"), allow_odd_lot=True
+            symbol, TradeSide.LONG, Decimal("100"), Decimal("99")
         )
         if self.was_halted_this_day:
             assert decision.approved is False

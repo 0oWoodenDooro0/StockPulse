@@ -1,5 +1,5 @@
 ---
-status: accepted (default mode superseded by ADR-0006; swing remains opt-in)
+status: superseded by ADR-0007
 ---
 
 # Dual-Mode Small-Capital Cash Swing Strategy Extending Intraday AMT

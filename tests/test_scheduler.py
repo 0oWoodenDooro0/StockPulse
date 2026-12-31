@@ -13,7 +13,7 @@ from hypothesis import given
 from hypothesis import settings as h_settings
 from hypothesis import strategies as st
 
-from stockpulse.config import AppSettings, StrategyMode
+from stockpulse.config import AppSettings
 from stockpulse.engine.state_machine import EngineState, SignalEventType
 from stockpulse.journal import IntradayJournal
 from stockpulse.journal.store import JournalTradeRecord
@@ -338,7 +338,6 @@ async def test_run_serve_once_full_day_wall_clock_eod_flatten_and_summary(
         hold_open_after_prints=True,
     )
     settings = AppSettings(
-        strategy_mode=StrategyMode.INTRADAY,
         account_equity=Decimal("1000000"),
         data_dir=tmp_path,
     )
@@ -441,7 +440,6 @@ async def test_run_serve_eod_summary_filters_journal_rows_to_trade_date(
         summaries = await run_serve(
             ["2330"],
             settings=AppSettings(
-                strategy_mode=StrategyMode.INTRADAY,
                 account_equity=Decimal("1000000"),
                 data_dir=tmp_path,
             ),
@@ -471,7 +469,6 @@ async def test_run_serve_once_skips_non_trading_day_and_after_close(tmp_path: Pa
     from stockpulse.scheduler import run_serve
 
     settings = AppSettings(
-        strategy_mode=StrategyMode.INTRADAY,
         account_equity=Decimal("1000000"),
         data_dir=tmp_path,
     )
@@ -540,7 +537,6 @@ async def test_run_serve_continuous_skips_weekend_and_runs_two_trading_days(
         hold_open_after_prints=True,
     )
     settings = AppSettings(
-        strategy_mode=StrategyMode.INTRADAY,
         account_equity=Decimal("1000000"),
         data_dir=tmp_path,
     )
@@ -578,7 +574,6 @@ async def test_run_serve_mid_session_resume_restores_journal_and_marks_resumed(
     rest = _FakeRest(_meta_2330(), {"2330": _prior_5m_bars("2330", date(2026, 1, 2))})
     stream = _FakeStream(prints_by_call=[[]], clock=clock, hold_open_after_prints=True)
     settings = AppSettings(
-        strategy_mode=StrategyMode.INTRADAY,
         account_equity=Decimal("1000000"),
         data_dir=tmp_path,
     )
@@ -631,7 +626,6 @@ async def test_run_serve_recovers_from_stream_error_and_bootstrap_failure_with_a
         hold_open_after_prints=True,
     )
     settings = AppSettings(
-        strategy_mode=StrategyMode.INTRADAY,
         account_equity=Decimal("1000000"),
         data_dir=tmp_path,
     )
@@ -687,7 +681,6 @@ async def test_run_serve_alerts_and_reconnects_on_premature_clean_stream_close(
 
     stream = _PrematureThenHoldStream(prints_by_call=[], clock=clock)
     settings = AppSettings(
-        strategy_mode=StrategyMode.INTRADAY,
         account_equity=Decimal("1000000"),
         data_dir=tmp_path,
     )
@@ -725,7 +718,6 @@ async def test_run_serve_graceful_stop_does_not_emit_fake_eod_summary(tmp_path: 
     rest = _FakeRest(_meta_2330(), {"2330": _prior_5m_bars("2330", date(2026, 1, 2))})
     stream = _FakeStream(prints_by_call=[[]], clock=clock, hold_open_after_prints=True)
     settings = AppSettings(
-        strategy_mode=StrategyMode.INTRADAY,
         account_equity=Decimal("1000000"),
         data_dir=tmp_path,
     )
@@ -764,7 +756,6 @@ async def test_run_serve_rejects_over_five_symbols_before_sleeping(tmp_path: Pat
     rest = _FakeRest({}, {})
     stream = _FakeStream(prints_by_call=[])
     settings = AppSettings(
-        strategy_mode=StrategyMode.INTRADAY,
         account_equity=Decimal("1000000"),
         data_dir=tmp_path,
     )
@@ -967,10 +958,8 @@ async def test_run_serve_auto_select_symbols_screens_daily_and_excludes_unafford
         hold_open_after_prints=True,
     )
     settings = AppSettings(
-        strategy_mode=StrategyMode.INTRADAY,
         account_equity=Decimal("100000"),
         allow_short=True,
-        allow_odd_lot=False,
         enforce_cash_cap=True,
         auto_select_symbols=True,
         fugle_ws_max_symbols=2,
@@ -1000,7 +989,7 @@ async def test_run_serve_auto_select_symbols_screens_daily_and_excludes_unafford
     assert "2330" not in summaries[0].bootstrapped_symbols
 
 
-async def test_run_serve_auto_select_skipped_in_swing_and_uses_restarted_journal_equity(
+async def test_run_serve_auto_select_uses_restarted_journal_equity(
     tmp_path: Path,
 ) -> None:
     from stockpulse.risk.engine import DailySessionRiskState
@@ -1037,10 +1026,8 @@ async def test_run_serve_auto_select_skipped_in_swing_and_uses_restarted_journal
     rest = _FakeRest(metas, bars_5m)
     stream = _FakeStream(prints_by_call=[[]], clock=clock, hold_open_after_prints=True)
     settings = AppSettings(
-        strategy_mode=StrategyMode.INTRADAY,
         account_equity=Decimal("100000"),
         allow_short=True,
-        allow_odd_lot=False,
         enforce_cash_cap=True,
         auto_select_symbols=True,
         fugle_ws_max_symbols=2,
