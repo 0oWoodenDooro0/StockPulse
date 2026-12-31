@@ -339,10 +339,7 @@ class FugleRestClient:
     ) -> Path | None:
         if self._cache_dir is None:
             return None
-        return (
-            self._cache_dir
-            / f"{symbol}_{timeframe}_{start.isoformat()}_{end.isoformat()}.json"
-        )
+        return self._cache_dir / f"{symbol}_{timeframe}_{start.isoformat()}_{end.isoformat()}.json"
 
     def fetch_intraday_candles(self, symbol: str, timeframe: int = 5) -> list[CandleBar]:
         """Fetch the current session's intraday candles (oldest first)."""
@@ -352,9 +349,7 @@ class FugleRestClient:
         )
         if not isinstance(items, list):
             return []
-        return [
-            _parse_candle_item(item, symbol, timeframe) for item in items
-        ]
+        return [_parse_candle_item(item, symbol, timeframe) for item in items]
 
     def fetch_intraday_trades(self, symbol: str, *, limit: int = 500) -> list[TradePrint]:
         """Fetch intra-session trade prints (paginated), filtering auction/markers/junk."""
@@ -459,9 +454,7 @@ class FugleStreamClient:
         while True:
             try:
                 async with connect_fn(self._ws_url) as ws:
-                    await ws.send(
-                        json.dumps({"event": "auth", "data": {"apikey": self._api_key}})
-                    )
+                    await ws.send(json.dumps({"event": "auth", "data": {"apikey": self._api_key}}))
                     for symbol in validated:
                         await ws.send(
                             json.dumps(

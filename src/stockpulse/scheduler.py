@@ -531,9 +531,7 @@ async def run_serve(
             f"got {len(validated)}"
         )
     screener_pool = (
-        list(candidate_symbols)
-        if candidate_symbols is not None
-        else settings.candidate_symbol_list
+        list(candidate_symbols) if candidate_symbols is not None else settings.candidate_symbol_list
     )
 
     summaries: list[SessionSummary] = []
@@ -605,10 +603,7 @@ async def run_serve(
                 persisted_eq = existing_day.starting_equity + existing_day.realized_pnl
                 if persisted_eq > Decimal("0"):
                     today_equity = persisted_eq
-            elif (
-                last_risk_state is not None
-                and last_risk_state.trade_date != window.trade_date
-            ):
+            elif last_risk_state is not None and last_risk_state.trade_date != window.trade_date:
                 carried = last_risk_state.starting_equity + last_risk_state.realized_pnl
                 if carried > Decimal("0"):
                     today_equity = carried

@@ -228,12 +228,8 @@ def test_risk_engine_board_lot_sizing_and_rejections() -> None:
     assert not engine.evaluate_entry(
         "2330", TradeSide.SHORT, Decimal("100"), Decimal("99")
     ).approved
-    assert not engine.evaluate_entry(
-        "2330", TradeSide.LONG, Decimal("0"), Decimal("99")
-    ).approved
-    assert not engine.evaluate_entry(
-        "2330", TradeSide.LONG, Decimal("100"), Decimal("-5")
-    ).approved
+    assert not engine.evaluate_entry("2330", TradeSide.LONG, Decimal("0"), Decimal("99")).approved
+    assert not engine.evaluate_entry("2330", TradeSide.LONG, Decimal("100"), Decimal("-5")).approved
 
 
 def test_daily_loss_halt_is_monotone_and_resets_next_day() -> None:
@@ -414,9 +410,7 @@ def test_journal_persists_open_notional_and_migrates_legacy_daily_sessions(tmp_p
         loaded = reopened.get_daily_session(day)
         assert loaded is not None
         assert loaded.open_notional_by_symbol == {"2303": Decimal("84834")}
-        restored = IntradayRiskEngine(
-            loaded.starting_equity, day, enforce_cash_cap=True
-        )
+        restored = IntradayRiskEngine(loaded.starting_equity, day, enforce_cash_cap=True)
         restored.state = loaded
         assert restored.available_cash == Decimal("15166")
         blocked = restored.evaluate_entry("2618", TradeSide.LONG, Decimal("46"), Decimal("45.8"))
@@ -465,9 +459,7 @@ def test_journal_opens_legacy_db_with_removed_swing_tables_non_destructively(
             "CREATE TABLE open_positions (symbol TEXT PRIMARY KEY, shares INTEGER NOT NULL)"
         )
         conn.execute("INSERT INTO open_positions VALUES ('2303', 100)")
-        conn.execute(
-            "CREATE TABLE portfolio_state (mode TEXT PRIMARY KEY, equity TEXT NOT NULL)"
-        )
+        conn.execute("CREATE TABLE portfolio_state (mode TEXT PRIMARY KEY, equity TEXT NOT NULL)")
         conn.execute("INSERT INTO portfolio_state VALUES ('swing', '100000')")
         conn.commit()
 
@@ -1015,12 +1007,9 @@ def test_prop_evaluate_entry_respects_budget_and_lot_multiples(
     assert decision.estimated_max_loss <= decision.risk_budget
     assert decision.cost_adjusted_be is not None
     assert is_valid_tick(decision.cost_adjusted_be)
-    assert (
-        calculate_trade_pnl(
-            side, entry_price, decision.cost_adjusted_be, decision.shares, fee_discount
-        )[2]
-        >= Decimal("0")
-    )
+    assert calculate_trade_pnl(
+        side, entry_price, decision.cost_adjusted_be, decision.shares, fee_discount
+    )[2] >= Decimal("0")
 
     assert decision.shares % BOARD_LOT_SHARES == 0
     assert decision.lots == decision.shares // BOARD_LOT_SHARES
@@ -1090,9 +1079,7 @@ class _RiskEngineStateMachine(RuleBasedStateMachine):
 
     @rule(symbol=st.sampled_from(["2330", "2317", "2454", "2308", "2382"]))
     def open_position(self, symbol: str) -> None:
-        decision = self.engine.evaluate_entry(
-            symbol, TradeSide.LONG, Decimal("100"), Decimal("99")
-        )
+        decision = self.engine.evaluate_entry(symbol, TradeSide.LONG, Decimal("100"), Decimal("99"))
         if self.was_halted_this_day:
             assert decision.approved is False
             assert decision.reject_reason == "DAILY_LOSS_HALT"

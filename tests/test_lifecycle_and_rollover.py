@@ -246,9 +246,7 @@ def test_shared_intraday_lifecycle_entry_be_and_exit() -> None:
         total_volume=1000,
         bins={Decimal("98"): 200, Decimal("100"): 600, Decimal("102"): 200},
     )
-    engine = SymbolAuctionEngine(
-        "2303", prior, prior_pocs=[Decimal("100"), Decimal("112")]
-    )
+    engine = SymbolAuctionEngine("2303", prior, prior_pocs=[Decimal("100"), Decimal("112")])
     risk = IntradayRiskEngine(Decimal("1000000"), day)
     settings = AppSettings(
         account_equity=Decimal("1000000"),
@@ -562,6 +560,3 @@ async def test_run_watch_rollover_flattens_lingering_open_trade_and_carries_equi
         and e.timestamp.astimezone(TAIPEI_TZ).date() == day2
     ]
     assert len(day2_oob) == 1
-
-
-

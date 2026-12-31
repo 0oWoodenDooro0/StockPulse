@@ -73,5 +73,5 @@ uv run stockcli journal --mode BACKTEST
 - **靜態檢查與測試**：
 
 ```bash
-uv run ruff check src tests && uv run pytest
+uv run ruff format --check src tests && uv run ruff check src tests && uv run ty check src tests && uv run pytest
 ```

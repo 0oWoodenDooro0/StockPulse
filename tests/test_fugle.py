@@ -89,6 +89,7 @@ class TestTokenBucketRateLimiter:
         await limiter.aacquire()
         assert clock.slept == [pytest.approx(1.0)]
 
+
 # ---------------------------------------------------------------------------
 # FugleRestClient
 # ---------------------------------------------------------------------------
@@ -551,9 +552,7 @@ class TestFugleStreamClient:
         assert trade is not None and trade.serial == 9
 
     @pytest.mark.parametrize("bad_price", ["NaN", "Infinity", "-Infinity", "not-a-number"])
-    def test_parse_trade_message_rejects_non_finite_or_invalid_price(
-        self, bad_price: str
-    ) -> None:
+    def test_parse_trade_message_rejects_non_finite_or_invalid_price(self, bad_price: str) -> None:
         from stockpulse.market.fugle import FugleStreamClient
 
         client = FugleStreamClient("key")

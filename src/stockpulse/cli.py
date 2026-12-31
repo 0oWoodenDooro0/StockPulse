@@ -172,9 +172,7 @@ def select(
     _configure_logging()
     settings = AppSettings()
     try:
-        candidates = (
-            dedupe_tw_symbols(symbols) if symbols else settings.candidate_symbol_list
-        )
+        candidates = dedupe_tw_symbols(symbols) if symbols else settings.candidate_symbol_list
     except ValueError as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc

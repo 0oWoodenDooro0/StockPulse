@@ -532,8 +532,7 @@ async def test_run_serve_continuous_skips_weekend_and_runs_two_trading_days(
         _meta_2330(),
         {
             "2330": (
-                _prior_5m_bars("2330", date(2026, 1, 2))
-                + _prior_5m_bars("2330", date(2026, 1, 5))
+                _prior_5m_bars("2330", date(2026, 1, 2)) + _prior_5m_bars("2330", date(2026, 1, 5))
             )
         },
     )
@@ -1069,10 +1068,6 @@ async def test_run_serve_auto_select_uses_restarted_journal_equity(
     assert summaries[0].bootstrapped_symbols == ["2618"]
 
 
-
-
-
-
 class _FakeJournal:
     def __init__(self) -> None:
         self.session_upserts = 0
@@ -1157,9 +1152,7 @@ def _make_live_ctx(
     )
 
 
-async def test_process_live_events_dispatches_via_ctx_and_flags_halt(
-    monkeypatch, tmp_path
-) -> None:
+async def test_process_live_events_dispatches_via_ctx_and_flags_halt(monkeypatch, tmp_path) -> None:
     from types import SimpleNamespace
 
     from stockpulse import runner as runner_mod
@@ -1203,9 +1196,7 @@ async def test_process_live_events_dispatches_via_ctx_and_flags_halt(
     assert len(notifier.sent) == 3  # only the signal embed
 
 
-async def test_process_live_trade_step_routes_events_through_ctx(
-    monkeypatch, tmp_path
-) -> None:
+async def test_process_live_trade_step_routes_events_through_ctx(monkeypatch, tmp_path) -> None:
     from types import SimpleNamespace
 
     from stockpulse import runner as runner_mod
