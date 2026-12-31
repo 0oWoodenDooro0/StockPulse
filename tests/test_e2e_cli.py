@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, tzinfo
 from decimal import Decimal
 from pathlib import Path
 
@@ -1298,16 +1298,83 @@ async def test_run_watch_daily_loss_halt_blocks_entries_and_persists(tmp_path: P
     journal.close()
 
 
-def test_cli_market_status() -> None:
+@pytest.mark.parametrize(
+    (
+        "frozen_now",
+        "expected_date",
+        "expected_is_trading",
+        "expected_phase",
+        "expected_prev_day",
+        "expected_next_start",
+    ),
+    [
+        pytest.param(
+            datetime(2026, 1, 5, 10, 0, tzinfo=TAIPEI_TZ),
+            "2026-01-05",
+            "YES",
+            "REGULAR",
+            "2026-01-02",
+            "2026-01-05 08:50:00",
+            id="regular-trading-day",
+        ),
+        pytest.param(
+            datetime(2026, 1, 3, 10, 0, tzinfo=TAIPEI_TZ),
+            "2026-01-03",
+            "NO",
+            "CLOSED",
+            "2026-01-02",
+            "2026-01-05 08:50:00",
+            id="weekend",
+        ),
+        pytest.param(
+            datetime(2026, 1, 1, 10, 0, tzinfo=TAIPEI_TZ),
+            "2026-01-01",
+            "NO",
+            "CLOSED",
+            "2025-12-31",
+            "2026-01-02 08:50:00",
+            id="holiday",
+        ),
+    ],
+)
+def test_cli_market_status(
+    monkeypatch: pytest.MonkeyPatch,
+    frozen_now: datetime,
+    expected_date: str,
+    expected_is_trading: str,
+    expected_phase: str,
+    expected_prev_day: str,
+    expected_next_start: str,
+) -> None:
     from typer.testing import CliRunner
 
     from stockpulse.cli import app
 
+    class _FrozenDatetime:
+        @staticmethod
+        def now(tz: tzinfo | None = None) -> datetime:
+            return frozen_now if tz is None else frozen_now.astimezone(tz)
+
+    monkeypatch.setattr("stockpulse.cli.datetime", _FrozenDatetime)
+    monkeypatch.setenv("STOCKPULSE_PRE_MARKET_LEAD_MINUTES", "10")
+    monkeypatch.setenv("STOCKPULSE_POST_CLOSE_GRACE_MINUTES", "1")
+
     result = CliRunner().invoke(app, ["market", "status"])
     assert result.exit_code == 0, result.output
-    assert "XTAI Date" in result.output
-    assert "Session Phase" in result.output
-    assert "Previous Trading Day" in result.output
+
+    expected_rows = {
+        "XTAI Date": expected_date,
+        "Is Trading Day": expected_is_trading,
+        "Session Phase": expected_phase,
+        "Previous Trading Day": expected_prev_day,
+        "Next Session Start": expected_next_start,
+    }
+    for field, expected_value in expected_rows.items():
+        matching_lines = [line for line in result.output.splitlines() if field in line]
+        assert matching_lines, f"Missing row {field!r} in output:\n{result.output}"
+        assert any(expected_value in line for line in matching_lines), (
+            f"Expected {expected_value!r} in row {field!r}, got: {matching_lines}"
+        )
 
 
 def test_cli_watch_rejects_over_five_symbols_and_missing_key(
