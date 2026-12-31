@@ -1065,6 +1065,7 @@ def test_cli_swing_mode_preserves_odd_lot_and_skips_intraday_auto_select(
 
     from stockpulse.cli import app
 
+    monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("STOCKPULSE_ALLOW_ODD_LOT", raising=False)
     monkeypatch.setenv("STOCKPULSE_FUGLE_API_KEY", "test-key")
     monkeypatch.setenv("STOCKPULSE_DATA_DIR", str(tmp_path))
