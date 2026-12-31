@@ -19,23 +19,25 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_DISCORD_WEBHOOK_RE = re.compile(r"^(?P<prefix>/api(?:/v\d+)?/webhooks/\d+/)[^/?#]+(?P<suffix>.*)$")
+_DISCORD_WEBHOOK_RE = re.compile(
+    r"^(?P<prefix>/api(?:/v\d+)?/webhooks/[^/]+/)[^/]+(?P<suffix>/?)$"
+)
 
 _EVENT_META: dict[SignalEventType, tuple[str, int, str]] = {
     SignalEventType.OUT_OF_BALANCE: (
-        "脫離平衡區 (OUT_OF_BALANCE)",
+        "失衡方向確認 (OUT_OF_BALANCE)",
         0x3498DB,
-        "5 分 K 收盤突破前日價值區且 CVD 同向，確立當日偏多/偏空方向。",
+        "5 分 K 收盤離開前日價值區且 CVD 同向，確立單邊方向偏誤。",
     ),
     SignalEventType.LVN_ALERT: (
-        "脈衝 LVN 預警 (LVN_ALERT)",
+        "回測低量區警報 (LVN_ALERT)",
         0xF39C12,
-        "於脈衝波段內辨識到客觀 Q1 低量節點，等待回測與吸收觸發。",
+        "價格回測脈衝區間內之低量區 (LVN)，等待吸收與大單確認。",
     ),
     SignalEventType.ENTRY_TRIGGER: (
-        "確認進場觸發 (ENTRY_TRIGGER)",
+        "進場訊號觸發 (ENTRY_TRIGGER)",
         0x2ECC71,
-        "LVN 回測出現吸收、統計異常大單與 1 分實體確認 K，符合三步驟條件。",
+        "1 分 K 出現吸收、統計異常大單與實體確認 K，符合三步驟條件。",
     ),
     SignalEventType.MOVE_TO_BE: (
         "移動至含成本保本 (MOVE_TO_BE)",

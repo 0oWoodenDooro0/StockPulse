@@ -8,7 +8,7 @@ from pathlib import Path
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-_TW_SYMBOL_RE = re.compile(r"^[0-9A-Z]{4,6}$")
+_TW_SYMBOL_RE = re.compile(r"^[0-9A-Z]+$")
 
 
 def normalize_tw_symbol(symbol: str) -> str:

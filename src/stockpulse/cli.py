@@ -100,7 +100,7 @@ def market_status() -> None:
     table = Table(title="XTAI Market Status (Asia/Taipei)")
     table.add_column("Field", style="cyan")
     table.add_column("Value", style="bold")
-    table.add_row("Now (Taipei)", now_tw.strftime("%Y-%m-%d %H:%M:%S %Z"))
+    table.add_row("Local Time", now_tw.strftime("%Y-%m-%d %H:%M:%S %Z"))
     table.add_row("XTAI Date", today.isoformat())
     table.add_row("Is Trading Day", "YES" if is_trading else "NO")
     table.add_row("Session Phase", phase.value)
