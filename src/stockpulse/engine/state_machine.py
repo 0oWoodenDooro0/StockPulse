@@ -286,27 +286,76 @@ class SymbolAuctionEngine:
             return
         self.active_lvns = find_impulse_lvns(impulse_vp, self.impulse_origin, self.impulse_extreme)
 
-    def _check_position_price(self, ts: datetime, low: Decimal, high: Decimal) -> list[SignalEvent]:
+    def _check_position_price(
+        self, ts: datetime, open_price: Decimal, low: Decimal, high: Decimal
+    ) -> list[SignalEvent]:
         pos = self.position
         if pos is None:
             return []
 
+        is_trail = (
+            pos.is_trend_extension
+            and pos.trailing_stop_price is not None
+            and pos.stop_price == pos.trailing_stop_price
+        )
+        stop_event_type = (
+            SignalEventType.TRAILING_STOP if is_trail else SignalEventType.STOP_LOSS
+        )
+        stop_reason = "trailing_stop_hit" if is_trail else "stop_loss_hit"
+
         events: list[SignalEvent] = []
         if pos.side == TradeSide.LONG:
-            # 1) Stop loss / trailing stop takes priority.
-            if low <= pos.stop_price:
-                is_trail = (
-                    pos.is_trend_extension
-                    and pos.trailing_stop_price is not None
-                    and pos.stop_price == pos.trailing_stop_price
-                )
+            # 1) Gap open at or below stop fills at actual open/trade price.
+            if open_price <= pos.stop_price:
                 events.append(
                     SignalEvent(
                         timestamp=ts,
                         symbol=self.symbol,
-                        event_type=(
-                            SignalEventType.TRAILING_STOP if is_trail else SignalEventType.STOP_LOSS
-                        ),
+                        event_type=stop_event_type,
+                        side=pos.side,
+                        price=open_price,
+                        orderflow_mode=self.orderflow_mode,
+                        stop_price=pos.stop_price,
+                        target_poc=pos.target_poc,
+                        is_trend_extension=pos.is_trend_extension,
+                        cvd=self.current_cvd,
+                        reason=stop_reason,
+                    )
+                )
+                self.mark_position_closed()
+                return events
+
+            # 2) Gap open at or above target POC fills before any later intrabar pullback.
+            if (
+                not pos.is_trend_extension
+                and pos.target_poc is not None
+                and open_price >= pos.target_poc
+            ):
+                events.append(
+                    SignalEvent(
+                        timestamp=ts,
+                        symbol=self.symbol,
+                        event_type=SignalEventType.TAKE_PROFIT_POC,
+                        side=pos.side,
+                        price=open_price,
+                        orderflow_mode=self.orderflow_mode,
+                        stop_price=pos.stop_price,
+                        target_poc=pos.target_poc,
+                        is_trend_extension=False,
+                        cvd=self.current_cvd,
+                        reason="prior_poc_reached",
+                    )
+                )
+                self.mark_position_closed()
+                return events
+
+            # 3) Intrabar stop loss / trailing stop takes priority over intrabar target.
+            if low <= pos.stop_price:
+                events.append(
+                    SignalEvent(
+                        timestamp=ts,
+                        symbol=self.symbol,
+                        event_type=stop_event_type,
                         side=pos.side,
                         price=pos.stop_price,
                         orderflow_mode=self.orderflow_mode,
@@ -314,13 +363,13 @@ class SymbolAuctionEngine:
                         target_poc=pos.target_poc,
                         is_trend_extension=pos.is_trend_extension,
                         cvd=self.current_cvd,
-                        reason="trailing_stop_hit" if is_trail else "stop_loss_hit",
+                        reason=stop_reason,
                     )
                 )
                 self.mark_position_closed()
                 return events
 
-            # 2) Non-extension POC take-profit.
+            # 4) Non-extension intrabar POC take-profit.
             if not pos.is_trend_extension and pos.target_poc is not None and high >= pos.target_poc:
                 events.append(
                     SignalEvent(
@@ -340,45 +389,81 @@ class SymbolAuctionEngine:
                 self.mark_position_closed()
                 return events
 
-            # 3) Move to Cost-Adjusted Break-Even once retest extreme is broken.
-            if not pos.moved_to_be and high > pos.retest_extreme:
-                be_stop = (
-                    pos.cost_adjusted_be if pos.cost_adjusted_be is not None else pos.entry_price
-                )
+            # 5) Move to Cost-Adjusted Break-Even once price clears both retest extreme and BE.
+            be_stop = (
+                pos.cost_adjusted_be if pos.cost_adjusted_be is not None else pos.entry_price
+            )
+            if not pos.moved_to_be and high > pos.retest_extreme and high > be_stop:
                 pos.moved_to_be = True
-                pos.stop_price = be_stop
-                events.append(
-                    SignalEvent(
-                        timestamp=ts,
-                        symbol=self.symbol,
-                        event_type=SignalEventType.MOVE_TO_BE,
-                        side=pos.side,
-                        price=high,
-                        orderflow_mode=self.orderflow_mode,
-                        stop_price=be_stop,
-                        target_poc=pos.target_poc,
-                        retest_extreme=pos.retest_extreme,
-                        is_trend_extension=pos.is_trend_extension,
-                        cvd=self.current_cvd,
-                        reason="retest_extreme_broken",
+                if be_stop > pos.stop_price:
+                    pos.stop_price = be_stop
+                    events.append(
+                        SignalEvent(
+                            timestamp=ts,
+                            symbol=self.symbol,
+                            event_type=SignalEventType.MOVE_TO_BE,
+                            side=pos.side,
+                            price=high,
+                            orderflow_mode=self.orderflow_mode,
+                            stop_price=be_stop,
+                            target_poc=pos.target_poc,
+                            retest_extreme=pos.retest_extreme,
+                            is_trend_extension=pos.is_trend_extension,
+                            cvd=self.current_cvd,
+                            reason="retest_extreme_broken",
+                        )
                     )
-                )
             return events
 
         # SHORT position management
-        if high >= pos.stop_price:
-            is_trail = (
-                pos.is_trend_extension
-                and pos.trailing_stop_price is not None
-                and pos.stop_price == pos.trailing_stop_price
-            )
+        if open_price >= pos.stop_price:
             events.append(
                 SignalEvent(
                     timestamp=ts,
                     symbol=self.symbol,
-                    event_type=(
-                        SignalEventType.TRAILING_STOP if is_trail else SignalEventType.STOP_LOSS
-                    ),
+                    event_type=stop_event_type,
+                    side=pos.side,
+                    price=open_price,
+                    orderflow_mode=self.orderflow_mode,
+                    stop_price=pos.stop_price,
+                    target_poc=pos.target_poc,
+                    is_trend_extension=pos.is_trend_extension,
+                    cvd=self.current_cvd,
+                    reason=stop_reason,
+                )
+            )
+            self.mark_position_closed()
+            return events
+
+        if (
+            not pos.is_trend_extension
+            and pos.target_poc is not None
+            and open_price <= pos.target_poc
+        ):
+            events.append(
+                SignalEvent(
+                    timestamp=ts,
+                    symbol=self.symbol,
+                    event_type=SignalEventType.TAKE_PROFIT_POC,
+                    side=pos.side,
+                    price=open_price,
+                    orderflow_mode=self.orderflow_mode,
+                    stop_price=pos.stop_price,
+                    target_poc=pos.target_poc,
+                    is_trend_extension=False,
+                    cvd=self.current_cvd,
+                    reason="prior_poc_reached",
+                )
+            )
+            self.mark_position_closed()
+            return events
+
+        if high >= pos.stop_price:
+            events.append(
+                SignalEvent(
+                    timestamp=ts,
+                    symbol=self.symbol,
+                    event_type=stop_event_type,
                     side=pos.side,
                     price=pos.stop_price,
                     orderflow_mode=self.orderflow_mode,
@@ -386,7 +471,7 @@ class SymbolAuctionEngine:
                     target_poc=pos.target_poc,
                     is_trend_extension=pos.is_trend_extension,
                     cvd=self.current_cvd,
-                    reason="trailing_stop_hit" if is_trail else "stop_loss_hit",
+                    reason=stop_reason,
                 )
             )
             self.mark_position_closed()
@@ -411,26 +496,27 @@ class SymbolAuctionEngine:
             self.mark_position_closed()
             return events
 
-        if not pos.moved_to_be and low < pos.retest_extreme:
-            be_stop = pos.cost_adjusted_be if pos.cost_adjusted_be is not None else pos.entry_price
+        be_stop = pos.cost_adjusted_be if pos.cost_adjusted_be is not None else pos.entry_price
+        if not pos.moved_to_be and low < pos.retest_extreme and low < be_stop:
             pos.moved_to_be = True
-            pos.stop_price = be_stop
-            events.append(
-                SignalEvent(
-                    timestamp=ts,
-                    symbol=self.symbol,
-                    event_type=SignalEventType.MOVE_TO_BE,
-                    side=pos.side,
-                    price=low,
-                    orderflow_mode=self.orderflow_mode,
-                    stop_price=be_stop,
-                    target_poc=pos.target_poc,
-                    retest_extreme=pos.retest_extreme,
-                    is_trend_extension=pos.is_trend_extension,
-                    cvd=self.current_cvd,
-                    reason="retest_extreme_broken",
+            if be_stop < pos.stop_price:
+                pos.stop_price = be_stop
+                events.append(
+                    SignalEvent(
+                        timestamp=ts,
+                        symbol=self.symbol,
+                        event_type=SignalEventType.MOVE_TO_BE,
+                        side=pos.side,
+                        price=low,
+                        orderflow_mode=self.orderflow_mode,
+                        stop_price=be_stop,
+                        target_poc=pos.target_poc,
+                        retest_extreme=pos.retest_extreme,
+                        is_trend_extension=pos.is_trend_extension,
+                        cvd=self.current_cvd,
+                        reason="retest_extreme_broken",
+                    )
                 )
-            )
         return events
 
     def _update_trailing_stop(self, bar: CandleBar) -> None:
@@ -518,7 +604,9 @@ class SymbolAuctionEngine:
         )
 
         if self.state in (EngineState.IN_POSITION_LONG, EngineState.IN_POSITION_SHORT):
-            return self._check_position_price(trade.timestamp, trade.price, trade.price)
+            return self._check_position_price(
+                trade.timestamp, trade.price, trade.price, trade.price
+            )
 
         events: list[SignalEvent] = []
         if self.state == EngineState.IMBALANCE_LONG:
@@ -590,7 +678,7 @@ class SymbolAuctionEngine:
             bar_delta = self._bar_proxy_1m.last_delta
 
         if self.state in (EngineState.IN_POSITION_LONG, EngineState.IN_POSITION_SHORT):
-            events = self._check_position_price(bar.timestamp, bar.low, bar.high)
+            events = self._check_position_price(bar.timestamp, bar.open, bar.low, bar.high)
             if self.position is not None:
                 self._update_trailing_stop(bar)
             return events

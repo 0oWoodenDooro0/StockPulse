@@ -7,14 +7,21 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
 
+from stockpulse.engine.state_machine import (
+    ActivePositionPlan,
+    SignalEventType,
+    SymbolAuctionEngine,
+)
+from stockpulse.engine.volume_profile import VolumeProfile
 from stockpulse.market.calendar import TAIPEI_TZ
-from stockpulse.market.models import CandleBar, TradeSide
+from stockpulse.market.models import CandleBar, OrderflowMode, TradePrint, TradeSide
 from stockpulse.market.ticks import is_valid_tick, round_to_tick, step_ticks
 from stockpulse.risk.engine import (
     BOARD_LOT_SHARES,
     IntradayRiskEngine,
     calculate_leg_commission,
     calculate_trade_pnl,
+    compute_cost_adjusted_be,
 )
 from stockpulse.screener import evaluate_candidate, rank_daily_candidates
 
@@ -249,3 +256,139 @@ def test_prop_daily_screener_affordability_ranking_and_zero_lookahead(
         turnovers.append(ev.prior_turnover)
     # Strictly non-increasing turnover order
     assert turnovers == sorted(turnovers, reverse=True)
+
+
+@settings(max_examples=150, deadline=None)
+@given(
+    side=st.sampled_from([TradeSide.LONG, TradeSide.SHORT]),
+    raw_entry=st.integers(min_value=20, max_value=120),
+    stop_ticks=st.integers(min_value=2, max_value=12),
+    retest_offset_ticks=st.integers(min_value=-2, max_value=6),
+    step_deltas=st.lists(
+        st.tuples(
+            st.integers(min_value=-12, max_value=12),
+            st.integers(min_value=0, max_value=6),
+            st.integers(min_value=0, max_value=6),
+            st.booleans(),
+        ),
+        min_size=1,
+        max_size=12,
+    ),
+)
+def test_prop_intraday_move_to_be_protective_and_adverse_stop_fills(
+    side: TradeSide,
+    raw_entry: int,
+    stop_ticks: int,
+    retest_offset_ticks: int,
+    step_deltas: list[tuple[int, int, int, bool]],
+) -> None:
+    """MOVE_TO_BE never arms a breached stop; STOP_LOSS never records a phantom favorable fill."""
+    entry = round_to_tick(Decimal(raw_entry), "nearest")
+    stop = step_ticks(entry, -stop_ticks if side is TradeSide.LONG else stop_ticks)
+    if stop <= Decimal("0"):
+        return
+    be_price = compute_cost_adjusted_be(side, entry, BOARD_LOT_SHARES)
+    retest_extreme = step_ticks(
+        entry, retest_offset_ticks if side is TradeSide.LONG else -retest_offset_ticks
+    )
+    if retest_extreme <= Decimal("0"):
+        return
+
+    prior_profile = VolumeProfile(
+        bins={entry: 1000},
+        poc=entry,
+        vah=step_ticks(entry, 2),
+        val=max(Decimal("0.01"), step_ticks(entry, -2)),
+        total_volume=1000,
+    )
+    engine = SymbolAuctionEngine(
+        "2891",
+        prior_profile=prior_profile,
+        orderflow_mode=OrderflowMode.TICK_AGGRESSOR,
+    )
+    engine.confirm_position_opened(
+        ActivePositionPlan(
+            side=side,
+            entry_price=entry,
+            stop_price=stop,
+            initial_stop_price=stop,
+            retest_extreme=retest_extreme,
+            target_poc=None,
+            is_trend_extension=True,
+            cost_adjusted_be=be_price,
+        )
+    )
+
+    base_ts = datetime(2026, 12, 31, 9, 15, tzinfo=TAIPEI_TZ)
+    for idx, (open_off, up_off, down_off, as_trade) in enumerate(step_deltas):
+        if engine.position is None:
+            break
+        prior_stop = engine.position.stop_price
+        was_moved_to_be = engine.position.moved_to_be
+        try:
+            open_px = step_ticks(entry, open_off)
+            high_px = open_px if as_trade else step_ticks(open_px, up_off)
+            low_px = open_px if as_trade else step_ticks(open_px, -down_off)
+        except ValueError:
+            continue
+        if low_px <= Decimal("0") or open_px <= Decimal("0"):
+            continue
+
+        ts = base_ts + timedelta(minutes=idx)
+        if as_trade:
+            events = engine.on_trade(
+                TradePrint(symbol="2891", timestamp=ts, price=open_px, size=1, volume=1)
+            )
+        else:
+            events = engine.on_1m_bar(
+                CandleBar(
+                    symbol="2891",
+                    timestamp=ts,
+                    timeframe_minutes=1,
+                    open=open_px,
+                    high=high_px,
+                    low=low_px,
+                    close=open_px,
+                    volume=10,
+                )
+            )
+
+        for ev in events:
+            if ev.event_type is SignalEventType.MOVE_TO_BE:
+                assert not was_moved_to_be
+                assert engine.position is not None
+                assert engine.position.moved_to_be is True
+                assert ev.stop_price == be_price
+                if side is TradeSide.LONG:
+                    assert engine.position.stop_price > prior_stop
+                    assert engine.position.stop_price < high_px
+                else:
+                    assert engine.position.stop_price < prior_stop
+                    assert engine.position.stop_price > low_px
+                # Repeating the exact triggering trade price immediately after BE must not stop out
+                if as_trade:
+                    follow_ts = ts + timedelta(seconds=1)
+                    follow_events = engine.on_trade(
+                        TradePrint(
+                            symbol="2891",
+                            timestamp=follow_ts,
+                            price=open_px,
+                            size=1,
+                            volume=1,
+                        )
+                    )
+                    assert all(
+                        fe.event_type
+                        not in (SignalEventType.STOP_LOSS, SignalEventType.TRAILING_STOP)
+                        for fe in follow_events
+                    )
+            elif ev.event_type in (SignalEventType.STOP_LOSS, SignalEventType.TRAILING_STOP):
+                assert engine.position is None
+                if side is TradeSide.LONG:
+                    assert ev.price <= prior_stop
+                    if open_px <= prior_stop:
+                        assert ev.price == open_px
+                else:
+                    assert ev.price >= prior_stop
+                    if open_px >= prior_stop:
+                        assert ev.price == open_px

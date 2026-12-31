@@ -12,7 +12,7 @@ from stockpulse.engine.state_machine import SignalEventType
 from stockpulse.engine.swing_machine import SwingAuctionEngine
 from stockpulse.engine.volume_profile import VolumeProfile
 from stockpulse.market.calendar import TAIPEI_TZ
-from stockpulse.market.models import CandleBar, OrderflowMode, TradeSide
+from stockpulse.market.models import CandleBar, OrderflowMode, TradePrint, TradeSide
 from stockpulse.market.ticks import is_valid_tick, round_to_tick, step_ticks
 from stockpulse.risk.engine import (
     DEFAULT_FEE_DISCOUNT,
@@ -212,6 +212,91 @@ def test_prop_swing_engine_t0_lock_t1_gap_and_monotonic_stop(
             if ev.event_type is SignalEventType.MOVE_TO_BE:
                 assert engine.active_position is not None
                 assert engine.active_position.stop_price >= stop_before_t1
+                assert engine.active_position.stop_price < t1_high
+
+
+@settings(max_examples=120, deadline=None)
+@given(
+    raw_entry=st.integers(min_value=20, max_value=120),
+    stop_ticks=st.integers(min_value=2, max_value=10),
+    retest_offset_ticks=st.integers(min_value=-1, max_value=5),
+    price_offsets=st.lists(st.integers(min_value=-8, max_value=10), min_size=1, max_size=10),
+)
+def test_prop_swing_move_to_be_strictly_protective_below_trigger_high(
+    raw_entry: int,
+    stop_ticks: int,
+    retest_offset_ticks: int,
+    price_offsets: list[int],
+) -> None:
+    """Swing MOVE_TO_BE never places cost_adjusted_be at or above the triggering market price."""
+    entry = round_to_tick(Decimal(raw_entry), "nearest")
+    stop = step_ticks(entry, -stop_ticks)
+    if stop <= Decimal("0"):
+        return
+    be_price = compute_cost_adjusted_be(
+        TradeSide.LONG,
+        entry,
+        1000,
+        DEFAULT_FEE_DISCOUNT,
+        day_trade=False,
+        symbol="2891",
+    )
+    retest_high = step_ticks(entry, retest_offset_ticks)
+    if retest_high <= Decimal("0"):
+        return
+
+    entry_date = date(2026, 3, 2)
+    t1_date = date(2026, 3, 3)
+    engine = SwingAuctionEngine(
+        "2891",
+        _sample_weekly_profile(entry),
+        orderflow_mode=OrderflowMode.TICK_AGGRESSOR,
+    )
+    engine.confirm_position_opened(
+        entry_price=entry,
+        stop_price=stop,
+        entry_date=entry_date,
+        cost_adjusted_be=be_price,
+        target_price=None,
+        is_trend_extension=True,
+        retest_swing_high=retest_high,
+    )
+
+    for idx, off in enumerate(price_offsets):
+        if engine.active_position is None:
+            break
+        prior_stop = engine.active_position.stop_price
+        try:
+            px = step_ticks(entry, off)
+        except ValueError:
+            continue
+        if px <= Decimal("0"):
+            continue
+        ts = datetime(t1_date.year, t1_date.month, t1_date.day, 9, idx, tzinfo=TAIPEI_TZ)
+        events = engine.on_trade(
+            TradePrint(symbol="2891", timestamp=ts, price=px, size=1, volume=1)
+        )
+        for ev in events:
+            if ev.event_type is SignalEventType.MOVE_TO_BE:
+                assert engine.active_position is not None
+                assert engine.active_position.stop_price == be_price
+                assert engine.active_position.stop_price > prior_stop
+                assert engine.active_position.stop_price < px
+                # Repeating the exact triggering print must not immediately stop out
+                follow = engine.on_trade(
+                    TradePrint(
+                        symbol="2891",
+                        timestamp=ts + timedelta(seconds=1),
+                        price=px,
+                        size=1,
+                        volume=1,
+                    )
+                )
+                assert all(ev2.event_type is not SignalEventType.STOP_LOSS for ev2 in follow)
+            elif ev.event_type in (SignalEventType.STOP_LOSS, SignalEventType.TRAILING_STOP):
+                assert engine.active_position is None
+                assert ev.price <= prior_stop
+                assert ev.price == px
 
 
 class CashSwingSystemStateMachine(RuleBasedStateMachine):

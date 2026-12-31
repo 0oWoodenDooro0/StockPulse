@@ -954,3 +954,229 @@ class TestSymbolAuctionEngine:
         assert eng_short.position is not None
         assert eng_short.position.trailing_stop_price == Decimal("103.5")
         assert eng_short.position.stop_price == Decimal("103.5")
+
+    def test_move_to_be_waits_until_price_strictly_clears_cost_adjusted_be(self) -> None:
+        """Regression for 2891 live trade: never arm BE stop on breached side of market."""
+        prior = _make_prior_profile("58.1", "58.3", "58.7")
+
+        # SHORT (exact 2891 numbers): entry=57.7, retest_extreme=57.7, BE=57.5, stop=58.3
+        eng_short = SymbolAuctionEngine("2891", prior_profile=prior, prior_pocs=[Decimal("55.7")])
+        eng_short.confirm_position_opened(
+            ActivePositionPlan(
+                side=TradeSide.SHORT,
+                entry_price=Decimal("57.7"),
+                stop_price=Decimal("58.3"),
+                initial_stop_price=Decimal("58.3"),
+                retest_extreme=Decimal("57.7"),
+                target_poc=Decimal("55.7"),
+                is_trend_extension=False,
+                cost_adjusted_be=Decimal("57.5"),
+            )
+        )
+        # 57.6 breaks retest_extreme (57.7) but is still above cost_adjusted_be (57.5)
+        assert eng_short.on_trade(_trade(35, "57.6", 5, bid="57.6", ask="57.7")) == []
+        assert eng_short.position is not None
+        assert eng_short.position.stop_price == Decimal("58.3")
+        assert eng_short.position.moved_to_be is False
+
+        # 57.5 equals cost_adjusted_be (not strictly cleared) -> still must not arm stop at 57.5
+        assert eng_short.on_trade(_trade(35, "57.5", 5, bid="57.5", ask="57.6")) == []
+        assert eng_short.position.stop_price == Decimal("58.3")
+        assert eng_short.position.moved_to_be is False
+
+        # Rebound to 57.6 before clearing 57.5 must NOT stop out
+        assert eng_short.on_trade(_trade(35, "57.6", 5, bid="57.5", ask="57.6")) == []
+        assert eng_short.position is not None
+
+        # 57.4 strictly clears cost_adjusted_be (57.5) -> arms protective BE stop at 57.5
+        be_short = eng_short.on_trade(_trade(36, "57.4", 5, bid="57.4", ask="57.5"))
+        assert [e.event_type for e in be_short] == [SignalEventType.MOVE_TO_BE]
+        assert be_short[0].stop_price == Decimal("57.5")
+        assert eng_short.position.stop_price == Decimal("57.5")
+        assert eng_short.position.moved_to_be is True
+
+        # Next print at 57.4 stays open; print at 57.5 exits cleanly at BE
+        assert eng_short.on_trade(_trade(36, "57.4", 5, bid="57.4", ask="57.5")) == []
+        exit_short = eng_short.on_trade(_trade(37, "57.5", 5, bid="57.4", ask="57.5"))
+        assert [e.event_type for e in exit_short] == [SignalEventType.STOP_LOSS]
+        assert exit_short[0].price == Decimal("57.5")
+
+        # LONG mirror: entry=57.7, retest_extreme=57.7, BE=57.9, stop=57.1
+        eng_long = SymbolAuctionEngine("2891", prior_profile=prior, prior_pocs=[Decimal("59.7")])
+        eng_long.confirm_position_opened(
+            ActivePositionPlan(
+                side=TradeSide.LONG,
+                entry_price=Decimal("57.7"),
+                stop_price=Decimal("57.1"),
+                initial_stop_price=Decimal("57.1"),
+                retest_extreme=Decimal("57.7"),
+                target_poc=Decimal("59.7"),
+                is_trend_extension=False,
+                cost_adjusted_be=Decimal("57.9"),
+            )
+        )
+        assert eng_long.on_trade(_trade(35, "57.8", 5, bid="57.7", ask="57.8")) == []
+        assert eng_long.on_trade(_trade(35, "57.9", 5, bid="57.8", ask="57.9")) == []
+        assert eng_long.position is not None
+        assert eng_long.position.stop_price == Decimal("57.1")
+        assert eng_long.position.moved_to_be is False
+
+        be_long = eng_long.on_trade(_trade(36, "58.0", 5, bid="57.9", ask="58.0"))
+        assert [e.event_type for e in be_long] == [SignalEventType.MOVE_TO_BE]
+        assert be_long[0].stop_price == Decimal("57.9")
+        assert eng_long.position.stop_price == Decimal("57.9")
+        assert eng_long.position.moved_to_be is True
+        assert eng_long.on_trade(_trade(36, "58.0", 5, bid="57.9", ask="58.0")) == []
+        exit_long = eng_long.on_trade(_trade(37, "57.9", 5, bid="57.9", ask="58.0"))
+        assert [e.event_type for e in exit_long] == [SignalEventType.STOP_LOSS]
+        assert exit_long[0].price == Decimal("57.9")
+
+    def test_move_to_be_never_loosens_tighter_stop(self) -> None:
+        prior = _make_prior_profile("100.0", "101.0", "102.0")
+
+        eng_long = SymbolAuctionEngine("2330", prior_profile=prior)
+        eng_long.confirm_position_opened(
+            ActivePositionPlan(
+                side=TradeSide.LONG,
+                entry_price=Decimal("104.0"),
+                stop_price=Decimal("105.0"),
+                initial_stop_price=Decimal("103.0"),
+                retest_extreme=Decimal("106.0"),
+                target_poc=None,
+                is_trend_extension=True,
+                cost_adjusted_be=Decimal("104.5"),
+            )
+        )
+        assert eng_long.on_trade(_trade(10, "107.0", 5, bid="106.5", ask="107.0")) == []
+        assert eng_long.position is not None
+        assert eng_long.position.stop_price == Decimal("105.0")
+        assert eng_long.position.moved_to_be is True
+
+        eng_short = SymbolAuctionEngine("2330", prior_profile=prior)
+        eng_short.confirm_position_opened(
+            ActivePositionPlan(
+                side=TradeSide.SHORT,
+                entry_price=Decimal("104.0"),
+                stop_price=Decimal("103.0"),
+                initial_stop_price=Decimal("105.0"),
+                retest_extreme=Decimal("102.0"),
+                target_poc=None,
+                is_trend_extension=True,
+                cost_adjusted_be=Decimal("103.5"),
+            )
+        )
+        assert eng_short.on_trade(_trade(10, "101.0", 5, bid="101.0", ask="101.5")) == []
+        assert eng_short.position is not None
+        assert eng_short.position.stop_price == Decimal("103.0")
+        assert eng_short.position.moved_to_be is True
+
+    def test_adverse_gap_stop_and_target_fills_use_open_or_trade_price(self) -> None:
+        prior = _make_prior_profile("58.1", "58.3", "58.7")
+
+        # 1) SHORT trade gapping above stop_price -> fills at worse trade price (58.5), not 58.3
+        eng_s_trade = SymbolAuctionEngine("2891", prior_profile=prior)
+        eng_s_trade.confirm_position_opened(
+            ActivePositionPlan(
+                side=TradeSide.SHORT,
+                entry_price=Decimal("57.7"),
+                stop_price=Decimal("58.3"),
+                initial_stop_price=Decimal("58.3"),
+                retest_extreme=Decimal("57.7"),
+                target_poc=Decimal("55.7"),
+                is_trend_extension=False,
+                cost_adjusted_be=Decimal("57.5"),
+            )
+        )
+        sl_s = eng_s_trade.on_trade(_trade(20, "58.5", 10, bid="58.4", ask="58.5"))
+        assert [e.event_type for e in sl_s] == [SignalEventType.STOP_LOSS]
+        assert sl_s[0].price == Decimal("58.5")
+
+        # 2) LONG trade gapping below stop_price -> fills at worse trade price (56.8), not 57.1
+        eng_l_trade = SymbolAuctionEngine("2891", prior_profile=prior)
+        eng_l_trade.confirm_position_opened(
+            ActivePositionPlan(
+                side=TradeSide.LONG,
+                entry_price=Decimal("57.7"),
+                stop_price=Decimal("57.1"),
+                initial_stop_price=Decimal("57.1"),
+                retest_extreme=Decimal("57.7"),
+                target_poc=Decimal("59.7"),
+                is_trend_extension=False,
+                cost_adjusted_be=Decimal("57.9"),
+            )
+        )
+        sl_l = eng_l_trade.on_trade(_trade(20, "56.8", 10, bid="56.8", ask="56.9"))
+        assert [e.event_type for e in sl_l] == [SignalEventType.STOP_LOSS]
+        assert sl_l[0].price == Decimal("56.8")
+
+        # 3) SHORT 1m bar opening above stop_price -> fills at bar.open (58.6), not 58.3
+        eng_s_bar = SymbolAuctionEngine("2891", prior_profile=prior)
+        eng_s_bar.confirm_position_opened(
+            ActivePositionPlan(
+                side=TradeSide.SHORT,
+                entry_price=Decimal("57.7"),
+                stop_price=Decimal("58.3"),
+                initial_stop_price=Decimal("58.3"),
+                retest_extreme=Decimal("57.7"),
+                target_poc=Decimal("55.7"),
+                is_trend_extension=False,
+                cost_adjusted_be=Decimal("57.5"),
+            )
+        )
+        sl_s_bar = eng_s_bar.on_1m_bar(_bar(20, "58.6", "58.7", "58.0", "58.1", 50))
+        assert [e.event_type for e in sl_s_bar] == [SignalEventType.STOP_LOSS]
+        assert sl_s_bar[0].price == Decimal("58.6")
+
+        # 4) LONG 1m bar opening below stop_price -> fills at bar.open (56.9), not 57.1
+        eng_l_bar = SymbolAuctionEngine("2891", prior_profile=prior)
+        eng_l_bar.confirm_position_opened(
+            ActivePositionPlan(
+                side=TradeSide.LONG,
+                entry_price=Decimal("57.7"),
+                stop_price=Decimal("57.1"),
+                initial_stop_price=Decimal("57.1"),
+                retest_extreme=Decimal("57.7"),
+                target_poc=Decimal("59.7"),
+                is_trend_extension=False,
+                cost_adjusted_be=Decimal("57.9"),
+            )
+        )
+        sl_l_bar = eng_l_bar.on_1m_bar(_bar(20, "56.9", "57.5", "56.8", "57.4", 50))
+        assert [e.event_type for e in sl_l_bar] == [SignalEventType.STOP_LOSS]
+        assert sl_l_bar[0].price == Decimal("56.9")
+
+        # 5) Intrabar stop (open safely inside position) still fills at exact stop_price
+        eng_intra = SymbolAuctionEngine("2891", prior_profile=prior)
+        eng_intra.confirm_position_opened(
+            ActivePositionPlan(
+                side=TradeSide.SHORT,
+                entry_price=Decimal("57.7"),
+                stop_price=Decimal("58.3"),
+                initial_stop_price=Decimal("58.3"),
+                retest_extreme=Decimal("57.7"),
+                target_poc=Decimal("55.7"),
+                is_trend_extension=False,
+                cost_adjusted_be=Decimal("57.5"),
+            )
+        )
+        sl_intra = eng_intra.on_1m_bar(_bar(20, "58.0", "58.5", "57.9", "58.4", 50))
+        assert [e.event_type for e in sl_intra] == [SignalEventType.STOP_LOSS]
+        assert sl_intra[0].price == Decimal("58.3")
+
+        # 6) Gap open past target_poc fills at bar.open before any later intrabar reversal
+        eng_tp_gap = SymbolAuctionEngine("2891", prior_profile=prior)
+        eng_tp_gap.confirm_position_opened(
+            ActivePositionPlan(
+                side=TradeSide.SHORT,
+                entry_price=Decimal("57.7"),
+                stop_price=Decimal("58.3"),
+                initial_stop_price=Decimal("58.3"),
+                retest_extreme=Decimal("57.7"),
+                target_poc=Decimal("55.7"),
+                is_trend_extension=False,
+                cost_adjusted_be=Decimal("57.5"),
+            )
+        )
+        tp_gap = eng_tp_gap.on_1m_bar(_bar(20, "55.5", "58.5", "55.4", "58.4", 50))
+        assert [e.event_type for e in tp_gap] == [SignalEventType.TAKE_PROFIT_POC]
+        assert tp_gap[0].price == Decimal("55.5")

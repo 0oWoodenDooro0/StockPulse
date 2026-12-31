@@ -296,11 +296,13 @@ class SwingAuctionEngine:
             self.mark_position_closed()
             return [event]
 
-        # 5) Monotonic promotion to Cost-Adjusted Break-Even on break above retest_swing_high.
+        # 5) Monotonic promotion to Cost-Adjusted Break-Even once price clears both
+        #    retest_swing_high and cost_adjusted_be.
         if (
             not pos.moved_to_be
             and pos.retest_swing_high is not None
             and high > pos.retest_swing_high
+            and high > pos.cost_adjusted_be
         ):
             pos.moved_to_be = True
             if pos.cost_adjusted_be > pos.stop_price:
